@@ -1,0 +1,74 @@
+{
+  "daemon": {
+    "baseUrl": "http://127.0.0.1:7777/api/v1",
+    "port": 7777
+  },
+  "defaults": {
+    "model": "sonnet",
+    "maxTurns": 50,
+    "permissionPromptTool": "mcp__codelayer__request_permission"
+  },
+  "confluence": {
+    "url": "https://your-instance.atlassian.net/wiki",
+    "username": "${CONFLUENCE_USERNAME}",
+    "apiToken": "${CONFLUENCE_API_TOKEN}",
+    "spaces": {
+      "architecture": "EA",
+      "techStandards": "Standards",
+      "security": "INFOSEC"
+    }
+  },
+  "jira": {
+    "url": "https://your-instance.atlassian.net",
+    "username": "${JIRA_USERNAME}",
+    "apiToken": "${JIRA_API_TOKEN}"
+  },
+  "github": {
+    "org": "your-org",
+    "repoSetupWorkflow": "repo-setup.yml",
+    "appId": 0,
+    "clientId": "${GITHUB_APP_CLIENT_ID}",
+    "installationId": 0,
+    "privateKeyPath": "${GITHUB_APP_PRIVATE_KEY_PATH}"
+  },
+  "tfc": {
+    "resourcesRepoDir": "${TFC_RESOURCES_REPO_DIR}",
+    "organizations": {
+      "your-org": {
+        "apiToken": "${TFC_TOKEN}"
+      }
+    }
+  },
+  "unleash": {
+    "baseUrl": "${UNLEASH_BASE_URL}",
+    "apiToken": "${UNLEASH_API_TOKEN}",
+    "projectId": "default",
+    "environments": {
+      "dev": "development",
+      "qa": "qa",
+      "staging": "staging",
+      "prod": "production"
+    },
+    "segments": {
+      "internal": "internal-employees",
+      "beta": "beta-users"
+    },
+    "defaultBetaPercentage": 25,
+    "rolloutDwellTimeMs": {
+      "internal": 0,
+      "beta": 0
+    }
+  },
+  "layers": {
+    "initiation": { "enabled": true, "model": "sonnet" },
+    "planning": { "enabled": true, "model": "opus" },
+    "design": { "enabled": true, "model": "sonnet" },
+    "development": { "enabled": true, "model": "opus", "maxTurns": 200 },
+    "build": { "enabled": true, "model": "sonnet" },
+    "test": { "enabled": true, "model": "sonnet" },
+    "deploy": { "enabled": false },
+    "release": { "enabled": true, "model": "sonnet" },
+    "close": { "enabled": true, "model": "sonnet" },
+    "maintenance": { "enabled": false }
+  }
+}

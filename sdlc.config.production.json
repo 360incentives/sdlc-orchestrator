@@ -1,0 +1,75 @@
+{
+  "daemon": {
+    "baseUrl": "${HUMANLAYER_DAEMON_URL}",
+    "port": 7777
+  },
+  "defaults": {
+    "model": "sonnet",
+    "maxTurns": 50,
+    "permissionPromptTool": "",
+    "dangerouslySkipPermissions": true,
+    "dangerouslySkipPermissionsTimeoutMinutes": 30
+  },
+  "confluence": {
+    "url": "${CONFLUENCE_URL}",
+    "username": "${CONFLUENCE_USERNAME}",
+    "apiToken": "${CONFLUENCE_API_TOKEN}",
+    "spaces": {
+      "architecture": "EA",
+      "techStandards": "Standards",
+      "security": "INFOSEC"
+    }
+  },
+  "jira": {
+    "url": "${JIRA_URL}",
+    "username": "${JIRA_USERNAME}",
+    "apiToken": "${JIRA_API_TOKEN}"
+  },
+  "github": {
+    "org": "360incentives",
+    "repoSetupWorkflow": "repo-setup.yml",
+    "appId": 2840333,
+    "clientId": "${GITHUB_APP_CLIENT_ID}",
+    "installationId": 109361161,
+    "privateKeyPath": "/app/secrets/github-private-key.pem"
+  },
+  "tfc": {
+    "resourcesRepoDir": "/tmp/tfc-resources",
+    "organizations": {
+      "360-app": {
+        "apiToken": "${TFC_TOKEN_360_APP}"
+      },
+      "360-legacy": {
+        "apiToken": "${TFC_TOKEN_360_LEGACY}"
+      }
+    }
+  },
+  "unleash": {
+    "baseUrl": "${UNLEASH_BASE_URL}",
+    "apiToken": "${UNLEASH_API_TOKEN}",
+    "projectId": "default",
+    "environments": {
+      "dev": "development",
+      "qa": "qa",
+      "staging": "staging",
+      "prod": "production"
+    },
+    "segments": {
+      "internal": "internal-employees",
+      "beta": "beta-users"
+    },
+    "defaultBetaPercentage": 25
+  },
+  "layers": {
+    "initiation": { "enabled": true, "model": "sonnet" },
+    "planning": { "enabled": true, "model": "opus" },
+    "design": { "enabled": true, "model": "sonnet" },
+    "development": { "enabled": true, "model": "opus", "maxTurns": 200 },
+    "build": { "enabled": true, "model": "sonnet" },
+    "test": { "enabled": true, "model": "sonnet" },
+    "deploy": { "enabled": false },
+    "release": { "enabled": true, "model": "sonnet" },
+    "close": { "enabled": true, "model": "sonnet" },
+    "maintenance": { "enabled": false }
+  }
+}

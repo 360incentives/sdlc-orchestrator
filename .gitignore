@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.sdlc-orchestrator/
+
+# Config contains API tokens — never commit
+sdlc.config.json

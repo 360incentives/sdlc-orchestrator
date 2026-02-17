@@ -1,0 +1,27 @@
+{
+  "name": "sdlc-orchestrator",
+  "version": "0.1.0",
+  "description": "SDLC lifecycle orchestrator using HumanLayer daemon agents",
+  "type": "module",
+  "bin": {
+    "sdlc": "./dist/bin/sdlc.js"
+  },
+  "scripts": {
+    "dev": "tsx bin/sdlc.ts",
+    "build": "tsup",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@humanlayer/hld-sdk": "file:../humanlayer/hld/sdk/typescript",
+    "commander": "^13.0.0",
+    "js-yaml": "^4.1.1",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.0.0",
+    "tsup": "^8.3.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
