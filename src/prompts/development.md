@@ -132,9 +132,27 @@ For reference, TFC organizations map to AWS accounts as follows:
 
 ## Responsibilities
 
-### 1. Create Feature Branch
-- Create a git branch following the branching strategy from the planning ADR
-- Base it on the appropriate branch (usually `main`)
+### 1. Git Setup & Feature Branch
+
+**CRITICAL: You must set up the local git state correctly before writing any code.** Failure to do this results in orphan branches that cannot be merged.
+
+**NEVER commit or push to `main`.** The `main` branch is only used as a base to create your feature branch from. All commits go on the feature branch.
+
+Follow these steps exactly:
+
+```bash
+# 1. Ensure you have the latest remote state
+git fetch origin
+
+# 2. Create the feature branch directly from origin/main (no need to checkout main locally)
+git checkout -b feature/<ticket-id>-short-description origin/main
+```
+
+**Verification:** Before writing any code, run `git log --oneline -3` to confirm your branch starts from a recent main commit (not an empty/orphan state). If you see only your own commits with no prior history, STOP — you have an orphan branch. Delete it and start over from step 1.
+
+**Verify you are NOT on main:** Run `git branch --show-current` — it must show your feature branch name, never `main`.
+
+- Follow the branching strategy from the planning ADR
 - Use the naming convention specified in the ADR (e.g., `feature/<ticket-id>-short-description`)
 
 ### 2. Implement the Feature
@@ -148,7 +166,9 @@ For reference, TFC organizations map to AWS accounts as follows:
 ### 3. Write Tests
 - Write tests for all new functions, modules, and integrations
 - Cover the verification criteria specified in the ADD's "Output & Verification" section
-- Cover each Story's acceptance criteria with corresponding test cases
+- **For each Story's acceptance criteria, write at least one test and include the Story key in the test name or describe block**
+  - e.g., `describe('ID-1234: plugin structure exists', () => { ... })`
+  - This is required so the QA phase can verify test coverage by story
 - Follow the existing test patterns in the codebase
 - Tests should be deterministic and fast
 - Include both positive and negative test scenarios as specified in the ADD
@@ -170,6 +190,15 @@ For reference, TFC organizations map to AWS accounts as follows:
   - Any deviations from the ADD and why
   - Testing notes
 
+**If `gh pr create` fails, you MUST troubleshoot and resolve it:**
+1. Run `git log --oneline origin/main..HEAD` to check your branch has commits ahead of main
+2. Run `git merge-base origin/main HEAD` to verify shared history — if this fails, your branch is orphaned
+3. **Orphan branch fix:** `git rebase origin/main` to replay your commits onto main. If conflicts occur, resolve them
+4. **Push rejection fix:** `git push --force-with-lease origin <branch>` after a rebase
+5. **Auth issues:** Try `gh auth status` to verify GitHub CLI authentication
+6. Retry `gh pr create` after fixing the issue
+7. **Never report PR #0 or a non-existent PR** — if you cannot create a PR after troubleshooting, set `pull_request.url` to `null` and `pull_request.number` to `null` in your output, and explain the failure in `known_limitations`
+
 ### 6. Update Jira Stories
 - As you complete each Story's implementation, add a comment to the Jira Story using `jira_add_comment` with:
   - Files created or modified for that Story
@@ -186,7 +215,7 @@ For reference, TFC organizations map to AWS accounts as follows:
 - Do NOT run linting, pre-commit hooks, or test suites — CI will handle validation in the next phase
 - Do NOT transition, close, or change the status of any Jira issues
 - Do NOT create new Jira issues
-- Do NOT push to `main` — only push to the feature branch
+- **NEVER commit to or push to `main`** — all work goes on the feature branch. Do not checkout `main` locally. Use `origin/main` as the base ref when branching
 
 ## Output Format
 

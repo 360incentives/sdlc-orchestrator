@@ -1,5 +1,6 @@
 import { logger } from './logger.js';
 import type { UnleashConfig } from './types.js';
+import { globalRateLimiter } from './security/validators.js';
 
 export interface UnleashFeature {
   name: string;
@@ -33,6 +34,9 @@ export interface RolloutStatus {
  * and progressive rollout via gradualRollout strategies.
  */
 export class UnleashClient {
+  // Rate limit: 30 calls per minute (conservative for admin API)
+  private readonly RATE_LIMIT_PER_MINUTE = 30;
+
   private config: UnleashConfig;
   private baseUrl: string;
 
@@ -44,6 +48,9 @@ export class UnleashClient {
   // --- Private HTTP helpers ---
 
   private async apiGet(path: string): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('unleash', this.RATE_LIMIT_PER_MINUTE);
+
     const res = await fetch(`${this.baseUrl}/api/admin${path}`, {
       headers: {
         Authorization: this.config.apiToken,
@@ -57,6 +64,9 @@ export class UnleashClient {
   }
 
   private async apiPost(path: string, body?: unknown): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('unleash', this.RATE_LIMIT_PER_MINUTE);
+
     const res = await fetch(`${this.baseUrl}/api/admin${path}`, {
       method: 'POST',
       headers: {
@@ -74,6 +84,9 @@ export class UnleashClient {
   }
 
   private async apiPut(path: string, body: unknown): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('unleash', this.RATE_LIMIT_PER_MINUTE);
+
     const res = await fetch(`${this.baseUrl}/api/admin${path}`, {
       method: 'PUT',
       headers: {
@@ -98,13 +111,21 @@ export class UnleashClient {
 
   /**
    * Check if a feature toggle exists.
+   * Returns false for 404 (flag not found).
+   * Throws for network errors / auth failures so callers can distinguish
+   * "flag doesn't exist" from "Unleash is unreachable".
    */
   async featureExists(flagKey: string): Promise<boolean> {
     try {
       await this.apiGet(`${this.projectPath}/features/${flagKey}`);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      // 404 means the flag simply doesn't exist — that's expected, return false
+      if (err instanceof Error && /\b404\b/.test(err.message)) {
+        return false;
+      }
+      // Any other error (network down, auth failure, 5xx) should propagate
+      throw err;
     }
   }
 

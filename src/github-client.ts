@@ -1,5 +1,6 @@
-import { execSync } from 'child_process';
 import { logger } from './logger.js';
+import { gitCommand, ghCommand } from './security/command-execution.js';
+import { globalRateLimiter } from './security/validators.js';
 
 export interface GhCheckResult {
   name: string;
@@ -25,15 +26,22 @@ export interface CheckSummary {
  * Requires `gh` to be authenticated.
  */
 export class GitHubClient {
+  // Rate limit: 60 calls per minute (GitHub API limit is typically 5000/hour)
+  private readonly RATE_LIMIT_PER_MINUTE = 60;
+
   /**
    * Get the current check run results for a PR.
    */
   getPrChecks(repo: string, prNumber: number): CheckSummary {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      const raw = execSync(
-        `gh pr checks ${prNumber} --repo "${repo}" --json name,state,description,link,startedAt,completedAt`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' }
-      ).trim();
+      const raw = ghCommand([
+        'pr', 'checks', String(prNumber),
+        '--repo', repo,
+        '--json', 'name,state,description,link,startedAt,completedAt'
+      ], undefined, { timeout: 15000 });
 
       const checks: GhCheckResult[] = JSON.parse(raw);
       return this.summarizeChecks(checks);
@@ -163,11 +171,17 @@ export class GitHubClient {
    * Get the log output from a failed workflow run.
    */
   getFailedRunLogs(repo: string, branch: string): string {
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      const runsRaw = execSync(
-        `gh run list --repo "${repo}" --branch "${branch}" --status failure --json databaseId,name --limit 3`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' }
-      ).trim();
+      const runsRaw = ghCommand([
+        'run', 'list',
+        '--repo', repo,
+        '--branch', branch,
+        '--status', 'failure',
+        '--json', 'databaseId,name',
+        '--limit', '3'
+      ], undefined, { timeout: 15000 });
 
       const runs = JSON.parse(runsRaw) as { databaseId: number; name: string }[];
       if (runs.length === 0) return '';
@@ -175,12 +189,15 @@ export class GitHubClient {
       const logs: string[] = [];
       for (const run of runs) {
         try {
-          const log = execSync(
-            `gh run view ${run.databaseId} --repo "${repo}" --log-failed 2>/dev/null | head -200`,
-            { encoding: 'utf-8', timeout: 30000, stdio: 'pipe' }
-          ).trim();
+          const log = ghCommand([
+            'run', 'view', String(run.databaseId),
+            '--repo', repo,
+            '--log-failed'
+          ], undefined, { timeout: 30000 });
+          
           if (log) {
-            logs.push(`### ${run.name} (run ${run.databaseId})\n${log}`);
+            const lines = log.split('\n').slice(0, 200);
+            logs.push(`### ${run.name} (run ${run.databaseId})\n${lines.join('\n')}`);
           }
         } catch {
           // Some runs may not have downloadable logs
@@ -201,18 +218,25 @@ export class GitHubClient {
     prNumber: number,
     method: 'squash' | 'merge' | 'rebase' = 'squash',
   ): { success: boolean; sha?: string; error?: string } {
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      execSync(
-        `gh pr merge ${prNumber} --repo "${repo}" --${method} --auto=false --delete-branch=false`,
-        { encoding: 'utf-8', timeout: 30000, stdio: 'pipe' },
-      );
+      ghCommand([
+        'pr', 'merge', String(prNumber),
+        '--repo', repo,
+        `--${method}`,
+        '--auto=false',
+        '--delete-branch=false'
+      ], undefined, { timeout: 30000 });
 
       // Get the merge commit SHA
       try {
-        const prJson = execSync(
-          `gh pr view ${prNumber} --repo "${repo}" --json mergeCommit`,
-          { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
-        ).trim();
+        const prJson = ghCommand([
+          'pr', 'view', String(prNumber),
+          '--repo', repo,
+          '--json', 'mergeCommit'
+        ], undefined, { timeout: 15000 });
+        
         const parsed = JSON.parse(prJson);
         return { success: true, sha: parsed.mergeCommit?.oid };
       } catch {
@@ -232,11 +256,18 @@ export class GitHubClient {
     repo: string,
     search: string,
   ): { number: number; url: string; title: string; state: string } | undefined {
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      const raw = execSync(
-        `gh pr list --repo "${repo}" --state open --search "${search}" --json number,url,title,state --limit 1`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
-      ).trim();
+      const raw = ghCommand([
+        'pr', 'list',
+        '--repo', repo,
+        '--state', 'open',
+        '--search', search,
+        '--json', 'number,url,title,state',
+        '--limit', '1'
+      ], undefined, { timeout: 15000 });
+      
       const prs = JSON.parse(raw) as { number: number; url: string; title: string; state: string }[];
       return prs.length > 0 ? prs[0] : undefined;
     } catch {
@@ -248,11 +279,15 @@ export class GitHubClient {
    * Approve a PR using the gh CLI.
    */
   approvePr(repo: string, prNumber: number): boolean {
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      execSync(
-        `gh pr review ${prNumber} --repo "${repo}" --approve --body "Auto-approved by SDLC Orchestrator"`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
-      );
+      ghCommand([
+        'pr', 'review', String(prNumber),
+        '--repo', repo,
+        '--approve',
+        '--body', 'Auto-approved by SDLC Orchestrator'
+      ], undefined, { timeout: 15000 });
       return true;
     } catch (err) {
       logger.warn(`Failed to approve PR #${prNumber}: ${err instanceof Error ? err.message : err}`);
@@ -267,11 +302,15 @@ export class GitHubClient {
     repo: string,
     prNumber: number,
   ): { state: string; mergeable: string } {
+    globalRateLimiter.enforceRateLimit('github', this.RATE_LIMIT_PER_MINUTE);
+    
     try {
-      const raw = execSync(
-        `gh pr view ${prNumber} --repo "${repo}" --json state,mergeable`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
-      ).trim();
+      const raw = ghCommand([
+        'pr', 'view', String(prNumber),
+        '--repo', repo,
+        '--json', 'state,mergeable'
+      ], undefined, { timeout: 15000 });
+      
       const parsed = JSON.parse(raw);
       return {
         state: parsed.state ?? 'UNKNOWN',

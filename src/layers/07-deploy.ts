@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { gitCommand, ghCommand } from '../security/command-execution.js';
 import { z } from 'zod';
 import { Layer } from './base.js';
 import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
@@ -8,6 +8,8 @@ import { OrchestratorClient } from '../client.js';
 import { GitHubClient } from '../github-client.js';
 import { TfcClient, type TfcCostEstimate } from '../tfc-client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode, AdfInlineNode } from '../jira-adf.js';
 import { ConfluenceClient } from '../confluence-client.js';
 import { logger } from '../logger.js';
 import type { Step, RunContext, LayerName, LayerResult, ValidationResult } from '../types.js';
@@ -287,10 +289,11 @@ export class DeployLayer extends Layer {
             // Detect branch name from the PR
             let searchBranch = `feature/${context.ticketId}-tfc-workspaces`;
             try {
-              const prDetails = execSync(
-                `gh pr view ${foundPr.number} --repo "360incentives/tfc-resources" --json headRefName --jq .headRefName 2>/dev/null`,
-                { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-              ).trim();
+              const prDetails = ghCommand(
+                ['pr', 'view', String(foundPr.number), '--repo', '360incentives/tfc-resources', '--json', 'headRefName', '--jq', '.headRefName'],
+                undefined,
+                { timeout: 10000 },
+              );
               if (prDetails) searchBranch = prDetails;
             } catch { /* use default */ }
 
@@ -1255,54 +1258,72 @@ export class DeployLayer extends Layer {
     const statusLabel = output.overall_status === 'success' ? 'SUCCEEDED' :
       output.overall_status === 'partial' ? 'PARTIAL' :
       output.overall_status === 'blocked' ? 'BLOCKED' : 'FAILED';
+    const statusColor = statusBadgeColor(statusLabel);
 
-    const lines = [
-      `[SDLC Orchestrator] Deploy phase ${statusLabel}`,
-      '',
-      `PR merged: ${output.pr_merged ? 'Yes' : 'No'}`,
-      `Highest environment deployed: ${output.highest_env_deployed}`,
-      '',
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('[SDLC Orchestrator] Deploy Phase  '), adfBadge(statusLabel, statusColor)),
+      adfP(
+        adfBold('PR Merged: '), adfText(output.pr_merged ? 'Yes' : 'No'),
+        adfText('    '),
+        adfBold('Highest Environment: '), adfText(output.highest_env_deployed || 'none'),
+      ),
     ];
 
-    // Group by environment
+    // Per-environment sections
     for (const env of PROMOTION_ORDER) {
       const envDeploys = output.environments.filter(d => d.environment === env);
       if (envDeploys.length === 0) continue;
 
-      lines.push(`${env.toUpperCase()}:`);
+      blocks.push(adfRule(), adfH3(adfText(env.toUpperCase())));
+
       for (const d of envDeploys) {
-        const planIcon = d.plan_status === 'planned' ? '+' : '!';
-        const applyIcon = d.apply_status === 'applied' ? '+' : d.apply_status === 'skipped' ? '~' : '!';
-        lines.push(`  ${planIcon} ${d.organization}/${d.workspace}: plan=${d.plan_status}, apply=${d.apply_status}`);
-        lines.push(`    Changes: +${d.additions} ~${d.changes} -${d.destructions}`);
-        if (d.run_url) {
-          lines.push(`    Run: ${d.run_url}`);
-        }
+        const planColor = statusBadgeColor(d.plan_status);
+        const applyColor = d.apply_status === 'skipped' ? 'neutral' : statusBadgeColor(d.apply_status);
+
+        const workspaceItems: AdfInlineNode[] = [
+          adfBold(`${d.organization}/${d.workspace}  `),
+          adfText('plan: '), adfBadge(d.plan_status.toUpperCase(), planColor),
+          adfText('  apply: '), adfBadge(d.apply_status.toUpperCase(), applyColor),
+        ];
+        blocks.push(adfP(...workspaceItems));
+        blocks.push(adfP(
+          adfText('Changes: '),
+          adfBold(`+${d.additions}`), adfText(`  ~${d.changes}  `), adfBold(`-${d.destructions}`),
+          ...(d.run_url ? [adfText('    '), adfLink('View Run', d.run_url)] : []),
+        ));
       }
-      lines.push('');
     }
 
-    // Cost estimates section
+    // Cost estimates
     if (output.cost_estimates) {
-      lines.push('COST ESTIMATES (monthly):');
+      blocks.push(adfRule(), adfH3(adfText('Cost Estimates (Monthly)')));
+      const rows: AdfInlineNode[][] = [];
       for (const [envName, ce] of Object.entries(output.cost_estimates.by_environment)) {
         if (ce) {
-          lines.push(`  ${envName.toUpperCase()}: $${ce.proposed_monthly_cost}/mo (delta: $${ce.delta_monthly_cost}/mo, ${ce.matched_resources} resources matched, ${ce.unmatched_resources} unmatched)`);
+          rows.push([
+            adfBold(envName.toUpperCase()),
+            adfText(`  $${ce.proposed_monthly_cost}/mo  (delta: $${ce.delta_monthly_cost}/mo, ${ce.matched_resources} matched, ${ce.unmatched_resources} unmatched)`),
+          ]);
         }
       }
-      lines.push(`  TOTAL: prior=$${output.cost_estimates.total_prior_monthly_cost}/mo → proposed=$${output.cost_estimates.total_proposed_monthly_cost}/mo (delta=$${output.cost_estimates.total_delta_monthly_cost}/mo)`);
-      lines.push('');
+      const ce = output.cost_estimates;
+      rows.push([
+        adfBold('TOTAL'),
+        adfText(`  $${ce.total_prior_monthly_cost}/mo → $${ce.total_proposed_monthly_cost}/mo  (delta: $${ce.total_delta_monthly_cost}/mo)`),
+      ]);
+      blocks.push(adfUl(rows));
     }
 
     if (output.blocking_issues.length > 0) {
-      lines.push('Blocking Issues:');
-      for (const issue of output.blocking_issues) {
-        lines.push(`  - ${issue}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Blocking Issues')),
+        adfUl(output.blocking_issues.map(issue => [adfText(issue)])),
+      );
     }
 
     try {
-      await jira.addComment(context.ticketId, lines.join('\n'));
+      await jira.addCommentAdf(context.ticketId, adfDoc(...blocks));
       logger.info(`Deployment summary posted to ${context.ticketId}`, this.name);
     } catch (err) {
       logger.warn(`Failed to post deployment summary to ${context.ticketId}: ${err instanceof Error ? err.message : err}`, this.name);
@@ -1384,15 +1405,14 @@ export class DeployLayer extends Layer {
 
     try {
       // Fetch and checkout the PR branch
-      execSync(`git -C "${tfcRepoDir}" fetch origin "${prBranch}" 2>/dev/null`, {
-        encoding: 'utf-8', timeout: 15000, stdio: 'pipe',
-      });
+      gitCommand(['fetch', 'origin', prBranch], tfcRepoDir, { timeout: 15000 });
 
       // Get the list of .tf files changed in this PR vs main
-      const changedFiles = execSync(
-        `git -C "${tfcRepoDir}" diff --name-only origin/main...origin/${prBranch} -- '*.tf' 2>/dev/null`,
-        { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-      ).trim().split('\n').filter(Boolean);
+      const changedFiles = gitCommand(
+        ['diff', '--name-only', `origin/main...origin/${prBranch}`, '--', '*.tf'],
+        tfcRepoDir,
+        { timeout: 10000 },
+      ).split('\n').filter(Boolean);
 
       if (changedFiles.length === 0) return issues;
 
@@ -1401,19 +1421,21 @@ export class DeployLayer extends Layer {
 
       for (const dir of changedDirs) {
         // List all .tf files in that directory on the PR branch
-        const tfFiles = execSync(
-          `git -C "${tfcRepoDir}" ls-tree --name-only origin/${prBranch} "${dir}/" 2>/dev/null`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-        ).trim().split('\n').filter(f => f.endsWith('.tf'));
+        const tfFiles = gitCommand(
+          ['ls-tree', '--name-only', `origin/${prBranch}`, `${dir}/`],
+          tfcRepoDir,
+          { timeout: 10000 },
+        ).split('\n').filter(f => f.endsWith('.tf'));
 
         // Extract all module names from each file
         const modulesByFile = new Map<string, string[]>();
 
         for (const tfFile of tfFiles) {
           try {
-            const content = execSync(
-              `git -C "${tfcRepoDir}" show origin/${prBranch}:"${tfFile}" 2>/dev/null`,
-              { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
+            const content = gitCommand(
+              ['show', `origin/${prBranch}:${tfFile}`],
+              tfcRepoDir,
+              { timeout: 10000 },
             );
 
             const moduleNames: string[] = [];

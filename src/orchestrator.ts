@@ -4,11 +4,14 @@ import { LAYER_NAMES } from './types.js';
 import type { LayerName, RunContext, RunOptions, SDLCConfig, LayerResult } from './types.js';
 import { OrchestratorClient } from './client.js';
 import { loadConfig } from './config.js';
-import { createRunState, loadRunState, saveRunState, markLayerRunning, markLayerCompleted, markLayerSkipped, markLayerDenied } from './state.js';
+import { createRunState, loadRunState, saveRunState, markLayerCompleted, markLayerSkipped, markLayerDenied } from './state.js';
 import { getLayer, getAllLayers } from './layers/index.js';
 import { ProofAuditor } from './proof-auditor.js';
 import { loadPipelineStandards, type PipelineStandards } from './pipeline-standards.js';
 import { logger } from './logger.js';
+import { validateTicketId } from './security/validators.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfCode, adfRule, adfPanel, adfRisksTable } from './jira-adf.js';
+import type { AdfBlockNode } from './jira-adf.js';
 
 /** Maps each SDLC layer to the Jira status the epic should transition to.
  *  Multiple names are tried in order (handles workflow variations across projects). */
@@ -18,6 +21,7 @@ const LAYER_JIRA_STATUS: Partial<Record<LayerName, string[]>> = {
   design:      ['Solution Design', 'In Progress'],
   development: ['Agile Build & Delivery', 'In Development', 'Ready for Code Review', 'Ready For Code Review', 'In Review'],
   build:       ['Ready for Code Review'],
+  'ci-pipeline': ['Ready for Testing', 'Ready For Testing'],
   test:        ['Ready for Testing', 'Ready For Testing'],
   deploy:      ['Testing'],
   release:     ['PO Review', 'PO review'],
@@ -58,6 +62,12 @@ export class Orchestrator {
 
   async run(options: RunOptions): Promise<void> {
     // ── Pre-flight checks ──────────────────────────────────────
+
+    // 0. Validate ticket ID format
+    if (!validateTicketId(options.ticketId)) {
+      throw new Error(`Invalid ticket ID format: ${options.ticketId}. Expected format: PROJECT-NUMBER (e.g., ENG-123)`);
+    }
+    logger.info(`Validated ticket ID: ${options.ticketId}`);
 
     // 1. Verify working directory exists and is a git repo
     const absWorkingDir = path.resolve(options.workingDir);
@@ -154,8 +164,10 @@ export class Orchestrator {
       };
 
       try {
-        // Execute the layer
+        // Mark layer as running so the UI can show active status
         state.currentLayer = layerName;
+        state.layers[layerName].status = 'running';
+        state.layers[layerName].startedAt = new Date().toISOString();
         saveRunState(state);
 
         const result = await layer.execute(this.client, context);
@@ -257,106 +269,255 @@ export class Orchestrator {
     result: LayerResult,
     nextLayer: LayerName,
   ): Promise<void> {
-    const lines: string[] = [
-      `SDLC Pipeline — Human Review Required`,
-      ``,
-      `Layer "${completedLayer}" completed successfully but flagged issues requiring human review before proceeding to "${nextLayer}".`,
-    ];
-
     const validatedOutput = result.artifacts?.validatedOutput as Record<string, unknown> | undefined;
 
-    // Extract recommendation details
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('SDLC Pipeline — '), adfBadge('HUMAN REVIEW REQUIRED', 'yellow')),
+      adfP(
+        adfBold('Layer: '), adfText(completedLayer),
+        adfText('  →  '),
+        adfBold('Next: '), adfText(nextLayer),
+      ),
+    ];
+
+    // ── Layer summary ────────────────────────────────────────────
+    const implSummary = validatedOutput?.implementation_summary as string | undefined;
+    const designSummary = validatedOutput?.design_summary as string | undefined;
+    const summaryText = implSummary || designSummary || result.summary;
+    if (summaryText) {
+      blocks.push(adfP(adfBold('Summary: '), adfText(summaryText)));
+    }
+
+    // ── Proof audit results (applies to ALL layers) ───────────────
+    const proofAudit = result.artifacts?.proofAudit as Record<string, unknown> | undefined;
+    if (proofAudit) {
+      const auditIssues = proofAudit.issues as string[] | undefined;
+      const auditWarnings = proofAudit.warnings as string[] | undefined;
+      if (auditIssues?.length) {
+        blocks.push(
+          adfRule(),
+          adfH3(adfText('Proof Audit Issues')),
+          adfUl(auditIssues.map(issue => [adfText(issue)])),
+        );
+      }
+      if (auditWarnings?.length) {
+        blocks.push(
+          adfH3(adfText('Proof Audit Warnings')),
+          adfUl(auditWarnings.map(w => [adfText(w)])),
+        );
+      }
+    }
+
+    // ── Post-flight critical issues (development layer) ──────────
+    const postFlight = result.artifacts?.postFlightResult as Record<string, unknown> | undefined;
+    if (postFlight) {
+      const critical = postFlight.critical as string[] | undefined;
+      const pfWarnings = postFlight.warnings as string[] | undefined;
+      if (critical?.length) {
+        blocks.push(
+          adfRule(),
+          adfH3(adfText('Critical Issues')),
+          adfUl(critical.map(c => [adfBadge('CRITICAL', 'red'), adfText(`  ${c}`)])),
+        );
+      }
+      if (pfWarnings?.length) {
+        blocks.push(
+          adfH3(adfText('Warnings')),
+          adfUl(pfWarnings.map(w => [adfBadge('WARN', 'yellow'), adfText(`  ${w}`)])),
+        );
+      }
+    }
+
+    // ── Known limitations (development layer) ────────────────────
+    const knownLimitations = validatedOutput?.known_limitations as string[] | undefined;
+    if (knownLimitations?.length) {
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Known Limitations')),
+        adfUl(knownLimitations.map(lim => [adfText(lim)])),
+      );
+    }
+
+    // ── Development validation issues ────────────────────────────
+    const devValidation = result.artifacts?.developmentValidation as Record<string, unknown> | undefined;
+    if (devValidation) {
+      const devIssues = devValidation.issues as string[] | undefined;
+      if (devIssues?.length) {
+        blocks.push(
+          adfRule(),
+          adfH3(adfText('Development Validation Issues')),
+          adfUl(devIssues.map(issue => [adfText(issue)])),
+        );
+      }
+    }
+
+    // ── Branch and PR info (development layer) ───────────────────
+    const branch = validatedOutput?.branch as string | undefined;
+    const pr = validatedOutput?.pull_request as Record<string, unknown> | undefined;
+    if (branch || pr) {
+      const prNodes = pr?.number && typeof pr.number === 'number' && pr.number > 0 && pr.url
+        ? [adfBold('PR: '), adfLink(String(pr.url), String(pr.url))]
+        : branch
+          ? [adfBold('PR: '), adfText('Not created — agent failed to open a pull request')]
+          : [];
+      blocks.push(
+        adfRule(),
+        ...(branch ? [adfP(adfBold('Branch: '), adfText(branch))] : []),
+        ...(prNodes.length > 0 ? [adfP(...prNodes)] : []),
+      );
+    }
+
+    // ── Story coverage (development layer) ───────────────────────
+    const storiesImpl = validatedOutput?.stories_implemented as Array<Record<string, unknown>> | undefined;
+    if (storiesImpl?.length) {
+      const total = storiesImpl.length;
+      const implemented = storiesImpl.filter(s => s.status === 'implemented').length;
+      const blocked = storiesImpl.filter(s => s.status === 'blocked').length;
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Story Coverage: ${implemented}/${total}${blocked ? `  (${blocked} blocked)` : ''}`)),
+        adfUl(storiesImpl.map(s => {
+          const color = s.status === 'implemented' ? 'green' : s.status === 'blocked' ? 'red' : 'neutral';
+          return [
+            adfBadge(String(s.status).toUpperCase(), color),
+            adfText(`  ${s.key}: ${s.summary}`),
+            ...(s.notes ? [adfText(`  — ${s.notes}`)] : []),
+          ];
+        })),
+      );
+    }
+
+    // ── Initiation: recommendation ───────────────────────────────
     const recommendation = validatedOutput?.recommendation as Record<string, unknown> | undefined;
     if (recommendation) {
-      lines.push(``, `Decision: ${recommendation.decision}`);
+      blocks.push(
+        adfRule(),
+        adfP(adfBold('Decision: '), adfText(String(recommendation.decision ?? ''))),
+      );
       if (recommendation.rationale) {
-        lines.push(`Rationale: ${recommendation.rationale}`);
+        blocks.push(adfP(adfBold('Rationale: '), adfText(String(recommendation.rationale))));
       }
       const constraints = recommendation.constraints as string[] | undefined;
       if (constraints?.length) {
-        lines.push(``, `Constraints that must be resolved:`);
-        for (const c of constraints) {
-          lines.push(`- ${c}`);
-        }
+        blocks.push(
+          adfH3(adfText('Constraints to Resolve')),
+          adfUl(constraints.map(c => [adfText(c)])),
+        );
       }
     }
 
-    // Extract open questions
+    // ── Initiation: open questions ────────────────────────────────
     const openQuestions = validatedOutput?.open_questions as string[] | undefined;
     if (openQuestions?.length) {
-      lines.push(``, `Open questions requiring answers:`);
-      for (const q of openQuestions) {
-        lines.push(`- ${q}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Open Questions')),
+        adfUl(openQuestions.map(q => [adfText(q)])),
+      );
     }
 
-    // Extract standards validation issues
+    // ── Initiation: standards validation ─────────────────────────
     const standardsValidation = validatedOutput?.standards_validation as Record<string, unknown> | undefined;
     if (standardsValidation) {
-      const issues: string[] = [];
+      const svIssues: string[] = [];
       const hierarchy = standardsValidation.work_item_hierarchy as Record<string, unknown> | undefined;
       if (hierarchy && !hierarchy.valid) {
-        issues.push(`Work item hierarchy: ${hierarchy.cycle_fit || 'Epic missing parent Initiative'}`);
+        svIssues.push(`Work item hierarchy: ${hierarchy.cycle_fit || 'Epic missing parent Initiative'}`);
       }
       if (standardsValidation.epic_statement_complete === false) {
-        issues.push('Epic statement is incomplete (missing Business Outcomes or Leading Indicators)');
+        svIssues.push('Epic statement is incomplete (missing Business Outcomes or Leading Indicators)');
       }
       if (standardsValidation.user_story_format_valid === false) {
-        issues.push('User stories do not follow required "As a.../I want to.../so that..." format');
+        svIssues.push('User stories do not follow required "As a.../I want to.../so that..." format');
       }
       const archAssessment = standardsValidation.architecture_assessment_needed as string | undefined;
-      if (archAssessment && archAssessment !== 'none') {
-        issues.push(`${archAssessment} Architecture Assessment required before proceeding`);
+      if (archAssessment === 'L2' || archAssessment === 'L3') {
+        svIssues.push(`${archAssessment} Architecture Assessment required — architect review needed before proceeding`);
       }
-      if (issues.length > 0) {
-        lines.push(``, `Standards validation issues:`);
-        for (const issue of issues) {
-          lines.push(`- ${issue}`);
-        }
+      if (svIssues.length > 0) {
+        blocks.push(
+          adfRule(),
+          adfH3(adfText('Standards Validation Issues')),
+          adfUl(svIssues.map(issue => [adfBadge('FAIL', 'red'), adfText(`  ${issue}`)])),
+        );
+      }
+      if (archAssessment === 'L1') {
+        blocks.push(
+          adfPanel('info',
+            adfP(adfBold('L1 Architecture Assessment: '), adfText('Required for this work. Satisfied by the ADR and ADD produced in the planning and design phases — no separate review board needed.')),
+          ),
+        );
       }
     }
 
-    // Extract high-impact risks
+    // ── Initiation: high-impact risks ────────────────────────────
     const risks = validatedOutput?.risks as Array<Record<string, string>> | undefined;
     if (risks?.length) {
       const highRisks = risks.filter(r => r.impact === 'high' || r.likelihood === 'high');
       if (highRisks.length > 0) {
-        lines.push(``, `High-priority risks:`);
-        for (const r of highRisks) {
-          lines.push(`- ${r.id}: ${r.description} (likelihood: ${r.likelihood}, impact: ${r.impact})`);
-          lines.push(`  Mitigation: ${r.mitigation}`);
-        }
+        blocks.push(
+          adfRule(),
+          adfH3(adfText('High-Priority Risks')),
+          adfRisksTable(highRisks.map(r => ({
+            id: r.id ?? '',
+            description: r.description ?? '',
+            likelihood: r.likelihood ?? '',
+            impact: r.impact ?? '',
+            mitigation: r.mitigation ?? '',
+          }))),
+        );
       }
     }
 
-    // Design-layer compliance details (deviations/gaps)
+    // ── Design: compliance deviations/gaps ───────────────────────
     const compliance = validatedOutput?.compliance as Record<string, unknown> | undefined;
     if (compliance) {
       const deviations = compliance.deviations as Array<Record<string, string>> | undefined;
       if (deviations?.length) {
-        lines.push(``, `Standards deviations (${deviations.length}):`);
-        for (const d of deviations) {
-          lines.push(`- ${d.design_aspect}: deviates from "${d.standard}" — ${d.justification} (Risk: ${d.risk})`);
-        }
+        blocks.push(
+          adfRule(),
+          adfH3(adfText(`Standards Deviations (${deviations.length})`)),
+          adfUl(deviations.map(d => [
+            adfBadge(d.severity?.toUpperCase() ?? 'DEVIATION', d.severity === 'critical' ? 'red' : d.severity === 'high' ? 'yellow' : 'neutral'),
+            adfText(`  ${d.design_aspect}: deviates from `),
+            adfBold(`"${d.standard}"`),
+            adfText(`  — ${d.justification}  (Risk: ${d.risk})`),
+          ])),
+        );
       }
       const gaps = compliance.gaps as Array<Record<string, string>> | undefined;
       if (gaps?.length) {
-        lines.push(``, `Standards gaps (${gaps.length}):`);
-        for (const g of gaps) {
-          lines.push(`- ${g.design_aspect}: ${g.description} — Recommendation: ${g.recommendation}`);
-        }
+        blocks.push(
+          adfH3(adfText(`Standards Gaps (${gaps.length})`)),
+          adfUl(gaps.map(g => [
+            adfBold(`${g.design_aspect}: `), adfText(g.description),
+            adfText(`  — Recommendation: ${g.recommendation}`),
+          ])),
+        );
       }
     }
 
-    // Confluence/design doc links
-    const confluenceUrl = result.artifacts?.confluenceValidation as Record<string, unknown> | undefined;
-    if (confluenceUrl?.pageUrl) {
-      lines.push(``, `Design doc: ${confluenceUrl.pageUrl}`);
+    // ── Confluence/design doc link ────────────────────────────────
+    const confluenceValidation = result.artifacts?.confluenceValidation as Record<string, unknown> | undefined;
+    if (confluenceValidation?.pageUrl) {
+      blocks.push(
+        adfRule(),
+        adfP(adfBold('Design Doc: '), adfLink('View ADD', String(confluenceValidation.pageUrl))),
+      );
     }
 
-    lines.push(``, `Action: Resolve the items above, then run 'sdlc resume --ticket ${ticketId}' to continue the pipeline.`);
+    blocks.push(
+      adfRule(),
+      adfPanel('note',
+        adfP(
+          adfText('Resolve the items above, then run '),
+          adfCode(`sdlc resume --ticket ${ticketId}`),
+          adfText(' to continue the pipeline.'),
+        ),
+      ),
+    );
 
-    await this.postJiraNotification(ticketId, lines.join('\n'));
+    await this.postJiraNotificationAdf(ticketId, adfDoc(...blocks));
   }
 
   /**
@@ -367,21 +528,32 @@ export class Orchestrator {
     layerName: LayerName,
     result: LayerResult,
   ): Promise<void> {
-    const lines: string[] = [
-      `SDLC Pipeline — Layer Failed`,
-      ``,
-      `Layer "${layerName}" failed. The pipeline has been halted.`,
-      ``,
-      `Summary: ${result.summary}`,
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('SDLC Pipeline — '), adfBadge('LAYER FAILED', 'red')),
+      adfP(adfBold('Layer: '), adfText(layerName)),
+      adfP(adfBold('Summary: '), adfText(result.summary ?? 'No summary available')),
     ];
 
     if (result.error) {
-      lines.push(`Error: ${result.error}`);
+      blocks.push(
+        adfPanel('error',
+          adfP(adfBold('Error: '), adfText(result.error)),
+        ),
+      );
     }
 
-    lines.push(``, `Action: Investigate the failure, then run 'sdlc resume' to retry from this layer.`);
+    blocks.push(
+      adfRule(),
+      adfPanel('note',
+        adfP(
+          adfText('Investigate the failure, then run '),
+          adfCode('sdlc resume'),
+          adfText(' to retry from this layer.'),
+        ),
+      ),
+    );
 
-    await this.postJiraNotification(ticketId, lines.join('\n'));
+    await this.postJiraNotificationAdf(ticketId, adfDoc(...blocks));
   }
 
   /**
@@ -397,6 +569,25 @@ export class Orchestrator {
       const { JiraClient } = await import('./jira-client.js');
       const jira = new JiraClient(this.config.jira);
       await jira.addComment(ticketId, message);
+      logger.info(`Jira notification sent to ${ticketId}`);
+    } catch (err) {
+      logger.warn(`Failed to send Jira notification: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * Post a structured ADF comment to the Jira ticket. Fails silently if Jira is not configured.
+   */
+  private async postJiraNotificationAdf(ticketId: string, doc: import('./jira-adf.js').AdfDoc): Promise<void> {
+    if (!this.config.jira) {
+      logger.warn('Jira not configured — cannot send notification');
+      return;
+    }
+
+    try {
+      const { JiraClient } = await import('./jira-client.js');
+      const jira = new JiraClient(this.config.jira);
+      await jira.addCommentAdf(ticketId, doc);
       logger.info(`Jira notification sent to ${ticketId}`);
     } catch (err) {
       logger.warn(`Failed to send Jira notification: ${err instanceof Error ? err.message : String(err)}`);

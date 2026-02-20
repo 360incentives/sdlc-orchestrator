@@ -1,5 +1,6 @@
 import { logger } from './logger.js';
 import type { TfcConfig, TfcOrgConfig } from './types.js';
+import { globalRateLimiter, validateWorkspaceName, validateTfcOrgName } from './security/validators.js';
 
 const TFC_BASE_URL = 'https://app.terraform.io/api/v2';
 
@@ -38,10 +39,20 @@ export interface TfcPlanSummary {
  * Lightweight Terraform Cloud REST API client.
  */
 export class TfcClient {
+  // Rate limit: 30 calls per minute (TFC has stricter limits than GitHub/Jira)
+  private readonly RATE_LIMIT_PER_MINUTE = 30;
+  
   private config: TfcConfig;
 
   constructor(config: TfcConfig) {
     this.config = config;
+    
+    // Validate organization names on construction
+    for (const org of Object.keys(config.organizations)) {
+      if (!validateTfcOrgName(org)) {
+        logger.warn(`Invalid TFC organization name: ${org}`, 'security');
+      }
+    }
   }
 
   private getOrgToken(org: string): string | undefined {
@@ -49,6 +60,9 @@ export class TfcClient {
   }
 
   private async apiGet(path: string, token: string): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('tfc', this.RATE_LIMIT_PER_MINUTE);
+    
     const res = await fetch(`${TFC_BASE_URL}${path}`, {
       headers: {
         Authorization: `Bearer ${token}`,
@@ -62,6 +76,9 @@ export class TfcClient {
   }
 
   private async apiPost(path: string, token: string, body?: unknown): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('tfc', this.RATE_LIMIT_PER_MINUTE);
+    
     const res = await fetch(`${TFC_BASE_URL}${path}`, {
       method: 'POST',
       headers: {
@@ -80,8 +97,15 @@ export class TfcClient {
 
   /**
    * Find the workspace ID by name within an organization.
+   * Validates workspace name before API call.
    */
   async getWorkspaceId(org: string, workspaceName: string): Promise<string | undefined> {
+    // Validate workspace name
+    if (!validateWorkspaceName(workspaceName)) {
+      logger.warn(`Invalid workspace name: ${workspaceName}`, 'security');
+      return undefined;
+    }
+    
     const token = this.getOrgToken(org);
     if (!token) return undefined;
 

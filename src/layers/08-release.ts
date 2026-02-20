@@ -1,11 +1,13 @@
 import { z } from 'zod';
-import { execSync } from 'child_process';
+import { gitCommand, ghCommand, safeExec } from '../security/command-execution.js';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Layer } from './base.js';
 import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
 import { OrchestratorClient } from '../client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode } from '../jira-adf.js';
 import { UnleashClient } from '../unleash-client.js';
 import { logger } from '../logger.js';
 import type { Step, RunContext, LayerName, LayerResult, ValidationResult } from '../types.js';
@@ -191,44 +193,62 @@ export class ReleaseLayer extends Layer {
 
       // Create flag if needed
       let flagCreated = false;
-      const exists = await unleash.featureExists(flagKey);
-      if (!exists) {
-        try {
-          const ticketTitle = context.ticket?.title ?? context.ticketId;
-          await unleash.createFeature(
-            flagKey,
-            ticketTitle,
-            `Feature flag for ${context.ticketId}. Managed by SDLC orchestrator.`,
-          );
-          flagCreated = true;
-        } catch (err) {
-          logger.error(`Failed to create Unleash flag: ${err instanceof Error ? err.message : err}`, this.name);
-          blockingIssues.push(`Failed to create feature flag "${flagKey}"`);
-        }
-      } else {
-        logger.info(`Feature toggle "${flagKey}" already exists`, this.name);
-      }
+      let unleashReachable = true;
 
-      // Enable in prod
       try {
-        await unleash.enableFeature(flagKey, prodEnvKey);
+        const exists = await unleash.featureExists(flagKey);
+        if (!exists) {
+          try {
+            const ticketTitle = context.ticket?.title ?? context.ticketId;
+            await unleash.createFeature(
+              flagKey,
+              ticketTitle,
+              `Feature flag for ${context.ticketId}. Managed by SDLC orchestrator.`,
+            );
+            flagCreated = true;
+          } catch (err) {
+            logger.error(`Failed to create Unleash flag: ${err instanceof Error ? err.message : err}`, this.name);
+            blockingIssues.push(`Failed to create feature flag "${flagKey}"`);
+          }
+        } else {
+          logger.info(`Feature toggle "${flagKey}" already exists`, this.name);
+        }
       } catch (err) {
-        logger.warn(`Failed to enable flag in ${prodEnvKey}: ${err instanceof Error ? err.message : err}`, this.name);
+        // featureExists threw — Unleash is unreachable (network error, auth failure, etc.)
+        // This is a transient infrastructure issue, not a code problem. Warn but don't block release.
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(`Unleash unreachable — skipping feature flag management: ${msg}`, this.name);
+        unleashReachable = false;
+        featureFlagResult = {
+          flagKey,
+          created: false,
+          rollout_steps: [],
+          current_stage: 'none',
+        };
       }
 
-      // Progressive rollout
-      const dwellTimes = unleashConfig.rolloutDwellTimeMs ?? {};
-      const rolloutSteps = await this.performRollout(unleash, flagKey, prodEnvKey, segments, betaPct, dwellTimes);
+      if (unleashReachable) {
+        // Enable in prod
+        try {
+          await unleash.enableFeature(flagKey, prodEnvKey);
+        } catch (err) {
+          logger.warn(`Failed to enable flag in ${prodEnvKey}: ${err instanceof Error ? err.message : err}`, this.name);
+        }
 
-      const lastCompleted = [...rolloutSteps].reverse().find(s => s.status === 'completed');
-      const currentStage = lastCompleted?.stage ?? 'none';
+        // Progressive rollout
+        const dwellTimes = unleashConfig.rolloutDwellTimeMs ?? {};
+        const rolloutSteps = await this.performRollout(unleash, flagKey, prodEnvKey, segments, betaPct, dwellTimes);
 
-      featureFlagResult = {
-        flagKey,
-        created: flagCreated,
-        rollout_steps: rolloutSteps,
-        current_stage: currentStage,
-      };
+        const lastCompleted = [...rolloutSteps].reverse().find(s => s.status === 'completed');
+        const currentStage = lastCompleted?.stage ?? 'none';
+
+        featureFlagResult = {
+          flagKey,
+          created: flagCreated,
+          rollout_steps: rolloutSteps,
+          current_stage: currentStage,
+        };
+      }
     } else {
       logger.info('No Unleash config — skipping feature flag management', this.name);
     }
@@ -298,11 +318,8 @@ export class ReleaseLayer extends Layer {
 
   private getLatestTag(workingDir: string): string | undefined {
     try {
-      return execSync(`git -C "${workingDir}" describe --tags --abbrev=0 2>/dev/null`, {
-        encoding: 'utf-8',
-        timeout: 10000,
-        stdio: 'pipe',
-      }).trim() || undefined;
+      const tag = gitCommand(['describe', '--tags', '--abbrev=0'], workingDir, { timeout: 10000 });
+      return tag || undefined;
     } catch {
       return undefined;
     }
@@ -355,13 +372,9 @@ export class ReleaseLayer extends Layer {
 
     // Try GitHub's auto-generated release notes
     try {
-      const args = previousTag
-        ? `-f tag_name="${version}" -f previous_tag_name="${previousTag}"`
-        : `-f tag_name="${version}"`;
-      const raw = execSync(
-        `gh api repos/${repoName}/releases/generate-notes --method POST ${args}`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
-      ).trim();
+      const ghArgs = ['api', `repos/${repoName}/releases/generate-notes`, '--method', 'POST', '-f', `tag_name=${version}`];
+      if (previousTag) ghArgs.push('-f', `previous_tag_name=${previousTag}`);
+      const raw = ghCommand(ghArgs, undefined, { timeout: 15000 });
       const parsed = JSON.parse(raw);
       body = parsed.body ?? '';
     } catch {
@@ -372,10 +385,7 @@ export class ReleaseLayer extends Layer {
     if (!body) {
       try {
         const range = previousTag ? `${previousTag}..HEAD` : 'HEAD';
-        const log = execSync(
-          `git -C "${context.workingDir}" log ${range} --oneline`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-        ).trim();
+        const log = gitCommand(['log', range, '--oneline'], context.workingDir, { timeout: 10000 });
         const lines = log.split('\n').filter(Boolean);
         commitCount = lines.length;
         body = lines.map(l => `- ${l}`).join('\n');
@@ -422,10 +432,7 @@ export class ReleaseLayer extends Layer {
 
     try {
       const range = previousTag ? `${previousTag}..HEAD` : 'HEAD~20..HEAD';
-      const log = execSync(
-        `git -C "${workingDir}" log ${range} --format="%s" 2>/dev/null`,
-        { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-      ).trim();
+      const log = gitCommand(['log', range, '--format=%s'], workingDir, { timeout: 10000 });
 
       for (const line of log.split('\n').filter(Boolean)) {
         if (/^feat[:(]/i.test(line)) {
@@ -500,48 +507,77 @@ export class ReleaseLayer extends Layer {
     let releaseCreated = false;
     let releaseUrl: string | undefined;
 
-    // Create annotated tag
+    // Check if tag already exists locally (idempotency for retried pipeline runs)
     try {
-      execSync(
-        `git -C "${workingDir}" tag -a "${version}" -m "Release ${version}"`,
-        { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-      );
-      tagCreated = true;
-      logger.info(`Created git tag ${version}`, this.name);
-    } catch (err) {
-      logger.error(`Failed to create tag: ${err instanceof Error ? err.message : err}`, this.name);
-      return { tagCreated: false, releaseCreated: false };
+      const existing = gitCommand(['tag', '-l', version], workingDir, { timeout: 10000 });
+      if (existing.trim() === version) {
+        logger.info(`Tag ${version} already exists locally — reusing it`, this.name);
+        tagCreated = true;
+      }
+    } catch {
+      // ignore — will attempt creation below
     }
 
-    // Push tag
+    // Create annotated tag if not already present
+    if (!tagCreated) {
+      try {
+        gitCommand(['tag', '-a', version, '-m', `Release ${version}`], workingDir, { timeout: 10000 });
+        tagCreated = true;
+        logger.info(`Created git tag ${version}`, this.name);
+      } catch (err) {
+        logger.error(`Failed to create tag: ${err instanceof Error ? err.message : err}`, this.name);
+        return { tagCreated: false, releaseCreated: false };
+      }
+    }
+
+    // Push tag (idempotent — tag already on remote is not a failure)
     try {
-      execSync(
-        `git -C "${workingDir}" push origin "${version}"`,
-        { encoding: 'utf-8', timeout: 30000, stdio: 'pipe' },
-      );
+      gitCommand(['push', 'origin', version], workingDir, { timeout: 30000 });
       logger.info(`Pushed tag ${version} to origin`, this.name);
     } catch (err) {
-      logger.error(`Failed to push tag: ${err instanceof Error ? err.message : err}`, this.name);
-      return { tagCreated, releaseCreated: false };
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already exists/i.test(msg) || /\[rejected\]/i.test(msg)) {
+        logger.info(`Tag ${version} already exists on remote — treating as success`, this.name);
+      } else {
+        logger.error(`Failed to push tag: ${msg}`, this.name);
+        return { tagCreated, releaseCreated: false };
+      }
     }
 
-    // Create GitHub release
+    // Create GitHub release (idempotent — if already exists, fetch the existing URL)
     try {
-      // Write release notes to temp approach via stdin
-      const raw = execSync(
+      // Write release notes via stdin using --notes-file -
+      const raw = safeExec(
         `gh release create "${version}" --repo "${repoName}" --title "${version}" --notes-file - --latest`,
         {
-          encoding: 'utf-8',
           timeout: 30000,
-          stdio: ['pipe', 'pipe', 'pipe'],
+          stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
           input: releaseNotes,
         },
-      ).trim();
+      );
       releaseCreated = true;
       releaseUrl = raw || undefined;
       logger.info(`GitHub release created: ${releaseUrl ?? version}`, this.name);
     } catch (err) {
-      logger.warn(`Failed to create GitHub release: ${err instanceof Error ? err.message : err}`, this.name);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/already_exists/i.test(msg) || /already exists/i.test(msg) || /Release.*already/i.test(msg)) {
+        // Release already exists from a prior attempt — fetch its URL
+        try {
+          const existingUrl = ghCommand(
+            ['release', 'view', version, '--repo', repoName, '--json', 'url', '--jq', '.url'],
+            undefined,
+            { timeout: 15000 },
+          );
+          releaseCreated = true;
+          releaseUrl = existingUrl.trim() || undefined;
+          logger.info(`GitHub release ${version} already exists: ${releaseUrl ?? ''}`, this.name);
+        } catch {
+          releaseCreated = true;
+          logger.info(`GitHub release ${version} already exists (URL unavailable)`, this.name);
+        }
+      } else {
+        logger.warn(`Failed to create GitHub release: ${msg}`, this.name);
+      }
     }
 
     return { tagCreated, releaseCreated, releaseUrl };
@@ -690,52 +726,79 @@ export class ReleaseLayer extends Layer {
     const statusLabel = output.overall_status === 'success' ? 'SUCCEEDED' :
       output.overall_status === 'partial' ? 'PARTIAL' :
       output.overall_status === 'blocked' ? 'BLOCKED' : 'FAILED';
+    const statusColor = statusBadgeColor(statusLabel);
 
-    const lines = [
-      `[SDLC Orchestrator] Release phase ${statusLabel}`,
-      '',
-      `Version: ${output.release_version} (${output.version_bump} bump)`,
-      `Git tag: ${output.git_tag_created ? 'Created' : 'Failed'}`,
-      `GitHub release: ${output.github_release_created ? 'Created' : 'N/A'}`,
+    const tagColor = output.git_tag_created ? 'green' : 'red';
+    const tagLabel = output.git_tag_created ? 'CREATED' : 'FAILED';
+
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('[SDLC Orchestrator] Release Phase  '), adfBadge(statusLabel, statusColor)),
+      adfP(
+        adfBold('Version: '), adfText(`${output.release_version}  `),
+        adfText(`(${output.version_bump} bump)`),
+      ),
+      adfP(
+        adfBold('Git Tag: '), adfBadge(tagLabel, tagColor),
+        adfText('    '),
+        adfBold('GitHub Release: '),
+        output.release_notes.releaseUrl
+          ? adfLink('View Release', output.release_notes.releaseUrl)
+          : adfText(output.github_release_created ? 'Created' : 'N/A'),
+      ),
     ];
 
-    if (output.release_notes.releaseUrl) {
-      lines.push(`Release URL: ${output.release_notes.releaseUrl}`);
-    }
-
-    // Feature flag status
+    // Feature flag
     if (output.feature_flag) {
-      lines.push('', `Feature Flag: ${output.feature_flag.flagKey}`);
-      lines.push(`Created: ${output.feature_flag.created ? 'Yes' : 'Already existed'}`);
-      lines.push(`Current stage: ${output.feature_flag.current_stage}`);
+      const ff = output.feature_flag;
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Feature Flag: ${ff.flagKey}`)),
+        adfP(
+          adfBold('Stage: '), adfText(ff.current_stage),
+          adfText('    '),
+          adfBold(ff.created ? 'Newly created' : 'Already existed'),
+        ),
+      );
 
-      if (output.feature_flag.rollout_steps.length > 0) {
-        lines.push('Rollout steps:');
-        for (const step of output.feature_flag.rollout_steps) {
-          const icon = step.status === 'completed' ? '+' : step.status === 'skipped' ? '~' : '!';
-          lines.push(`  ${icon} ${step.stage}: ${step.status}${step.percentage > 0 ? ` (${step.percentage}%)` : ''}`);
-          if (step.error) {
-            lines.push(`    Error: ${step.error}`);
-          }
-        }
+      if (ff.rollout_steps.length > 0) {
+        blocks.push(
+          adfUl(ff.rollout_steps.map(step => {
+            const color = step.status === 'completed' ? 'green' : step.status === 'skipped' ? 'neutral' : 'red';
+            const nodes = [
+              adfBadge(step.status.toUpperCase(), color),
+              adfText(`  ${step.stage}`),
+              ...(step.percentage > 0 ? [adfText(` (${step.percentage}%)`)] : []),
+              ...(step.error ? [adfText(`  — ${step.error}`)] : []),
+            ];
+            return nodes;
+          })),
+        );
       }
     }
 
-    // CHANGELOG summary
+    // Changelog summary
     const entry = output.changelog_entry;
     const totalChanges = entry.sections.features.length + entry.sections.fixes.length +
       entry.sections.breaking.length + entry.sections.internal.length;
-    lines.push('', `CHANGELOG: ${totalChanges} entries (${entry.sections.features.length} features, ${entry.sections.fixes.length} fixes, ${entry.sections.breaking.length} breaking)`);
+    blocks.push(
+      adfRule(),
+      adfH3(adfText('Changelog')),
+      adfP(
+        adfBold(`${totalChanges} entries  `),
+        adfText(`${entry.sections.features.length} features  ${entry.sections.fixes.length} fixes  ${entry.sections.breaking.length} breaking`),
+      ),
+    );
 
     if (output.blocking_issues.length > 0) {
-      lines.push('', 'Blocking Issues:');
-      for (const issue of output.blocking_issues) {
-        lines.push(`  - ${issue}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Blocking Issues')),
+        adfUl(output.blocking_issues.map(issue => [adfText(issue)])),
+      );
     }
 
     try {
-      await jira.addComment(context.ticketId, lines.join('\n'));
+      await jira.addCommentAdf(context.ticketId, adfDoc(...blocks));
       logger.info(`Release summary posted to ${context.ticketId}`, this.name);
       return true;
     } catch (err) {

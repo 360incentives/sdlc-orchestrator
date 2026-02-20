@@ -9,34 +9,58 @@ The orchestrator has detected failing CI checks on the PR branch. Your query inc
 - The list of **failed Terraform Cloud speculative plans** (if applicable)
 - **Failure logs** (truncated) from the failed workflow runs
 
+The failing checks may be **infrastructure** (Terraform, tflint, checkov) or **application** (TypeScript, ESLint, Prettier, Jest, Backstage build pipeline). Determine which category applies from the log output before choosing your fix strategy.
+
 Your job is to read the failure output, diagnose the root cause, fix the code, commit, and push to the same branch so CI re-runs.
 
 ## Responsibilities
 
 ### 1. Diagnose Failures
 - Read the failure logs provided in the query carefully
-- Identify the specific errors — these are typically:
+- If the logs are truncated or unclear, use `gh run view <run-id> --repo <repo> --log-failed` to get full output
+- Identify the **failure category** — this determines which fix steps apply:
+
+#### Infrastructure / Terraform failures
   - `terraform fmt` failures (formatting)
   - `terraform validate` errors (HCL syntax, missing variables, bad references)
   - `tflint` violations (naming conventions, deprecated syntax)
   - `checkov` / security scan failures (missing encryption, overly permissive IAM, missing tags)
   - Compliance check failures (missing required tags, naming convention violations)
-  - Unit test failures
-  - Type errors or lint failures (for application code)
-- If the logs are truncated or unclear, use `gh run view <run-id> --repo <repo> --log-failed` to get more detail
+
+#### Application / TypeScript / Backstage failures
+  - TypeScript compilation errors (`tsc --noEmit` or `yarn tsc`)
+  - ESLint violations (`eslint`, `yarn lint`)
+  - Prettier formatting errors (`prettier --check`)
+  - Jest / Vitest test failures (`yarn test`, `yarn test:ci`)
+  - Backstage plugin build failures (`yarn build`, `yarn build:all`)
+  - Backstage catalog validation errors (malformed `catalog-info.yaml`)
+  - Missing or invalid environment variables referenced in code
+  - Import resolution errors (wrong path, missing package, `tsconfig.json` path alias issues)
+  - `yarn.lock` out of sync with `package.json`
 
 ### 2. Fix the Code
-- Make targeted fixes for each failure — do not refactor unrelated code
-- Common fixes:
-  - Run `terraform fmt -recursive` for formatting issues
-  - Add missing required tags (`env`, `capability_group`, `capability`, `service`, `data_classification`)
-  - Fix variable references and type constraints
-  - Correct resource naming to use `snake_case`
-  - Add missing `description` fields to variables
-  - Fix overly permissive IAM policies (remove wildcard `*` actions/resources)
-  - Add encryption configuration (KMS keys, TLS settings)
-  - Fix security group rules (remove `0.0.0.0/0` inbound)
-- For application code: fix type errors, lint violations, and failing tests
+
+#### Infrastructure / Terraform fixes
+- Run `terraform fmt -recursive` for formatting issues
+- Add missing required tags (`env`, `capability_group`, `capability`, `service`, `data_classification`)
+- Fix variable references and type constraints
+- Correct resource naming to use `snake_case`
+- Add missing `description` fields to variables
+- Fix overly permissive IAM policies (remove wildcard `*` actions/resources)
+- Add encryption configuration (KMS keys, TLS settings)
+- Fix security group rules (remove `0.0.0.0/0` inbound)
+
+#### Application / TypeScript / Backstage fixes
+- **TypeScript errors**: Fix type mismatches, missing type annotations, incorrect generics, or `any` type violations. Read the exact error line and type signature — do not cast with `as unknown as T` unless genuinely necessary.
+- **ESLint violations**: Fix the specific rule cited in the log. Common issues: unused imports, missing `return` types, `no-explicit-any`, `prefer-const`, `no-floating-promises`. Run `yarn lint --fix` for auto-fixable rules.
+- **Prettier formatting**: Run `yarn prettier --write <files>` or `npx prettier --write <files>` to auto-format. Do not hand-edit whitespace.
+- **Test failures**: Read the exact assertion failure. Fix the production code that causes the test to fail — do NOT modify test expectations or skip tests. If a test is testing a contract you changed intentionally, update the snapshot or expected value but document why.
+- **Backstage build failures**: Check `packages/app/src`, `packages/backend/src`, and `plugins/` for the failing module. Common causes: missing Backstage plugin registration, wrong API ref, missing `createPlugin` export, or incompatible `@backstage/*` package versions.
+- **`catalog-info.yaml` errors**: Validate against the Backstage catalog schema — check `apiVersion`, `kind`, `metadata.name`, and `spec` fields. Ensure `spec.owner` references a valid group in the org.
+- **`yarn.lock` out of sync**: Run `yarn install --frozen-lockfile` to detect the mismatch, then `yarn install` (without frozen) to regenerate. Commit the updated `yarn.lock`.
+- **Import/path errors**: Check `tsconfig.json` path aliases and `baseUrl`. Verify the imported module exists at the referenced path. Fix the import — do not create stub files.
+
+Make targeted fixes for each failure — do not refactor unrelated code.
 
 ### 3. Commit & Push
 - Stage only the files you changed

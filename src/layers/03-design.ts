@@ -35,6 +35,15 @@ const StandardReviewedSchema = z.object({
   relevance: z.string(),
 });
 
+const DesignRiskSchema = z.object({
+  id: z.string(),
+  category: z.enum(['technical', 'security', 'operational', 'compliance']),
+  description: z.string().min(5),
+  likelihood: z.enum(['low', 'medium', 'high']),
+  impact: z.enum(['low', 'medium', 'high']),
+  mitigation: z.string().min(5),
+});
+
 export const TfcWorkspaceSpecSchema = z.object({
   service_name: z.string(),                           // "privatelink-redshift-consumer"
   organization: z.string(),                            // "360-app" | "360-legacy" | "360-infra"
@@ -64,6 +73,8 @@ export const DesignOutputSchema = z.object({
     gaps: z.array(GapSchema).default([]),
     requires_human_review: z.boolean(),
   }),
+  risks: z.array(DesignRiskSchema).min(1),
+  add_has_risks: z.boolean().default(false),
 });
 
 export type DesignOutput = z.infer<typeof DesignOutputSchema>;
@@ -125,17 +136,41 @@ export class DesignLayer extends Layer {
           logger.warn(`  - ${issue}`, this.name);
         }
 
-        logger.info('Continuing session to publish ADD to Confluence...', this.name);
+        const isWrongSpace = validation.wrongSpace === true;
+        logger.info(
+          isWrongSpace
+            ? `ADD was published to the wrong space (${validation.spaceKey}) — continuing session to re-publish to ID space...`
+            : 'Continuing session to publish ADD to Confluence...',
+          this.name,
+        );
 
         try {
-          const fixPrompt = [
-            `The design document was NOT published to Confluence. You MUST publish it now.`,
-            ``,
-            `Use confluence_search to find the ADD (Architecture Design Documents) parent page in the EA space.`,
-            `Then use confluence_create_page to create the design document as a child page.`,
-            `Title: ADD-${context.ticketId}: <your design title>`,
-            `Include the full design content you produced.`,
-          ].join('\n');
+          const fixPrompt = isWrongSpace
+            ? [
+                `The ADD (Architecture Design Document) was published to the WRONG Confluence space (${validation.spaceKey ?? 'EA'}).`,
+                `The page "${validation.pageTitle}" exists at: ${validation.pageUrl}`,
+                ``,
+                `You MUST create a new ADD page in the ID space instead. Steps:`,
+                `1. Search for the ADD parent page in the ID space: CQL = space = "ID" AND title ~ "Architecture Design" AND type = page`,
+                `2. If no parent page found in ID, search: space = "ID" AND title ~ "ADD" AND type = page`,
+                `3. Use confluence_create_page with the ID space's spaceId and a parentId from within the ID space`,
+                `4. Copy the full content from the existing ADD (page ID: ${validation.pageId}) into the new page`,
+                `5. Title: ADD-${context.ticketId}: <your design title>`,
+                `6. Verify the new page URL contains /spaces/ID/`,
+                ``,
+                `The old EA page can be left as-is — do NOT delete it.`,
+              ].join('\n')
+            : [
+                `The design document was NOT published to Confluence. You MUST publish it now.`,
+                ``,
+                `Steps:`,
+                `1. Search for the ADD parent page in the ID space: CQL = space = "ID" AND title ~ "Architecture Design" AND type = page`,
+                `2. If not found, try: space = "ID" AND title ~ "ADD" AND type = page`,
+                `3. Use confluence_create_page with the ID space's spaceId and a parentId from within the ID space ONLY`,
+                `4. Title: ADD-${context.ticketId}: <your design title>`,
+                `5. Include the full design content you produced`,
+                `6. NEVER use a page from the EA space as the parentId`,
+              ].join('\n');
 
           const { sessionId: continuedId } = await client.continueSession(sessionId, fixPrompt);
           const retrySession = await client.waitForSessionComplete(continuedId);
@@ -161,10 +196,57 @@ export class DesignLayer extends Layer {
         }
       }
 
+      // --- Validate ADD contains a Risks section ---
+      let addHasRisks = false;
+      if (validation.found && validation.pageId) {
+        addHasRisks = await confluence.checkPageHasRisksSection(validation.pageId);
+        logger.info(`ADD risks section: ${addHasRisks ? 'FOUND' : 'MISSING'}`, this.name);
+
+        if (!addHasRisks) {
+          logger.warn('ADD is missing a Risks section — continuing session to add it', this.name);
+          try {
+            const riskFixPrompt = [
+              `The ADD (Architecture Design Document) you published to Confluence is MISSING a Risks section.`,
+              ``,
+              `You MUST update the ADD at ${validation.pageUrl} to include a "Risks" section (h2 heading).`,
+              `For each risk, document:`,
+              `  - Risk ID (R-1, R-2, ...)`,
+              `  - Category: technical / security / operational / compliance`,
+              `  - Description: what could go wrong during implementation or operation`,
+              `  - Likelihood (Low / Medium / High)`,
+              `  - Impact (Low / Medium / High)`,
+              `  - Mitigation: concrete steps to reduce the risk`,
+              ``,
+              `Use confluence_update_page or confluence_append_content to add this section to page ID: ${validation.pageId}`,
+              `Minimum requirement: at least one risk must be documented.`,
+            ].join('\n');
+
+            const { sessionId: continuedId } = await client.continueSession(sessionId, riskFixPrompt);
+            const retrySession = await client.waitForSessionComplete(continuedId);
+
+            if (retrySession.status === 'completed') {
+              addHasRisks = await confluence.checkPageHasRisksSection(validation.pageId);
+              logger.info(`ADD risks section after fix: ${addHasRisks ? 'FOUND' : 'STILL MISSING'}`, this.name);
+
+              const prevCost = (result.artifacts?.costUsd as number) ?? 0;
+              const prevDuration = (result.artifacts?.durationMs as number) ?? 0;
+              result.artifacts = {
+                ...result.artifacts,
+                costUsd: prevCost + (retrySession.costUsd ?? 0),
+                durationMs: prevDuration + (retrySession.durationMs ?? 0),
+              };
+            }
+          } catch (err) {
+            logger.warn(`Risk fix session failed: ${err instanceof Error ? err.message : err}`, this.name);
+          }
+        }
+      }
+
       result.artifacts = {
         ...result.artifacts,
         confluenceValidation: {
           addPublished: validation.found,
+          addHasRisks,
           pageId: validation.pageId,
           pageUrl: validation.pageUrl,
           pageTitle: validation.pageTitle,

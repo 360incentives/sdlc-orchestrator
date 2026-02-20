@@ -6,8 +6,8 @@ import type { RunManager } from '../services/run-manager.js';
 import { StateWatcher } from '../services/state-watcher.js';
 import { LAYER_NAMES } from '../../../src/types.js';
 import type { LayerName, SDLCConfig } from '../../../src/types.js';
-import { JiraClient } from '../../../src/jira-client.js';
-import { loadRunState, markLayerDenied, saveRunState } from '../../../src/state.js';
+import { JiraClient, extractTextFromAdf } from '../../../src/jira-client.js';
+import { loadRunState, markLayerDenied, resetLayer, saveRunState } from '../../../src/state.js';
 
 export function createRunRoutes(runManager: RunManager, logger: Logger, configPath?: string): Router {
   const router = Router();
@@ -26,6 +26,7 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
       const {
         // Existing ticket mode
         ticketId: providedTicketId,
+        supplementalContext,
         // Create epic mode
         createEpic,
         jiraProject,
@@ -102,6 +103,36 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
         return;
       }
 
+      // Fetch ticket information from Jira if not provided
+      let ticketTitle = epicSummary;
+      let ticketBody = epicDescription;
+
+      if (!ticketTitle || !ticketBody) {
+        const config = loadConfig();
+        if (config.jira) {
+          try {
+            const jiraClient = new JiraClient(config.jira);
+            const issue = await jiraClient.getIssue(ticketId);
+            if (issue) {
+              ticketTitle = issue.fields.summary || ticketTitle;
+              // description is ADF JSON, not a plain string — extract plain text
+              const adfText = extractTextFromAdf(issue.fields.description);
+              ticketBody = adfText || ticketBody;
+              logger.info(`Fetched ticket info from Jira: ${ticketId}`);
+            }
+          } catch (err) {
+            logger.warn(`Failed to fetch ticket from Jira: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+
+      // Append user-supplied supplemental context (from UI "Use Existing Ticket" mode)
+      if (supplementalContext?.trim()) {
+        ticketBody = ticketBody
+          ? `${ticketBody}\n\n${supplementalContext.trim()}`
+          : supplementalContext.trim();
+      }
+
       // Determine working directory from GitHub repo
       let workingDir: string;
       const repoName = githubRepoMode === 'existing'
@@ -136,8 +167,8 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
         fromLayer,
         toLayer,
         singleLayer,
-        ticketTitle: epicSummary,
-        ticketBody: epicDescription,
+        ticketTitle,
+        ticketBody,
         // Pass along infrastructure and code context for the orchestrator
         tfcOrg,
         tfcWorkspaceMode,
@@ -157,26 +188,34 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
 
   // GET /runs — List all runs (optionally filtered by workingDir)
   router.get('/runs', (req, res) => {
-    const workingDir = req.query.workingDir as string;
+    try {
+      const workingDir = req.query.workingDir as string;
 
-    const runs = workingDir
-      ? runManager.listRuns(workingDir)
-      : runManager.listAllRuns();
+      const runs = workingDir
+        ? runManager.listRuns(workingDir)
+        : runManager.listAllRuns();
 
-    const summaries = runs.map(state => ({
-      ticketId: state.ticketId,
-      workingDir: state.workingDir,
-      currentLayer: state.currentLayer,
-      status: deriveRunStatus(state),
-      layerStatuses: Object.fromEntries(
-        LAYER_NAMES.map(name => [name, state.layers[name].status]),
-      ),
-      isActive: runManager.isActive(state.ticketId),
-      createdAt: state.createdAt,
-      updatedAt: state.updatedAt,
-    }));
+      const summaries = runs.map(state => {
+        const isActive = runManager.isActive(state.ticketId);
+        return {
+          ticketId: state.ticketId,
+          workingDir: state.workingDir,
+          currentLayer: state.currentLayer,
+          status: deriveRunStatus(state, isActive),
+          layerStatuses: Object.fromEntries(
+            LAYER_NAMES.map(name => [name, state.layers[name].status]),
+          ),
+          isActive,
+          createdAt: state.createdAt,
+          updatedAt: state.updatedAt,
+        };
+      });
 
-    res.json(summaries);
+      res.json(summaries);
+    } catch (err) {
+      logger.error(`Failed to list runs: ${err instanceof Error ? err.message : String(err)}`);
+      res.json([]);
+    }
   });
 
   // GET /runs/:ticketId — Full run status
@@ -198,7 +237,7 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
       ticketId: state.ticketId,
       workingDir: state.workingDir,
       currentLayer: state.currentLayer,
-      status: deriveRunStatus(state),
+      status: deriveRunStatus(state, runManager.isActive(ticketId)),
       isActive: runManager.isActive(ticketId),
       createdAt: state.createdAt,
       updatedAt: state.updatedAt,
@@ -338,6 +377,48 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
     }
   });
 
+  // POST /runs/:ticketId/layers/:layer/reset — Reset a layer back to pending
+  router.post('/runs/:ticketId/layers/:layer/reset', async (req, res) => {
+    try {
+      const { ticketId, layer } = req.params;
+      const { workingDir } = req.body;
+
+      if (!workingDir) {
+        res.status(400).json({ error: 'workingDir is required' });
+        return;
+      }
+      if (!LAYER_NAMES.includes(layer as LayerName)) {
+        res.status(400).json({ error: `Invalid layer: ${layer}` });
+        return;
+      }
+
+      // Don't reset a layer that is actively running
+      if (runManager.isActive(ticketId)) {
+        res.status(409).json({ error: 'Cannot reset a layer while the pipeline is running. Cancel the run first.' });
+        return;
+      }
+
+      const state = loadRunState(workingDir, ticketId);
+      if (!state) {
+        res.status(404).json({ error: `Run not found: ${ticketId}` });
+        return;
+      }
+
+      const prevStatus = state.layers[layer as LayerName].status;
+      resetLayer(state, layer as LayerName);
+      logger.info(`Reset layer ${layer} (was ${prevStatus}) for ${ticketId}`);
+
+      // Auto-resume from this layer
+      const result = await runManager.resumeRun(ticketId, workingDir, layer as LayerName);
+
+      res.json({ ticketId, layer, previousStatus: prevStatus, status: 'reset', resumed: result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error(`Failed to reset layer: ${message}`);
+      res.status(500).json({ error: message });
+    }
+  });
+
   // POST /runs/:ticketId/layers/:layer/deny — Deny a gate
   router.post('/runs/:ticketId/layers/:layer/deny', (req, res) => {
     const { ticketId, layer } = req.params;
@@ -385,12 +466,14 @@ export function createRunRoutes(runManager: RunManager, logger: Logger, configPa
   return router;
 }
 
-function deriveRunStatus(state: import('../../../src/types.js').RunState): string {
+function deriveRunStatus(state: import('../../../src/types.js').RunState, isActive: boolean): string {
   const statuses = LAYER_NAMES.map(n => state.layers[n].status);
 
   if (statuses.some(s => s === 'running')) return 'running';
   if (statuses.some(s => s === 'denied')) return 'paused';
   if (statuses.some(s => s === 'failed')) return 'failed';
   if (statuses.every(s => s === 'completed' || s === 'skipped')) return 'completed';
-  return 'running';
+  // Layers are partially complete but nothing is actively running
+  if (isActive) return 'running';
+  return 'stalled';
 }

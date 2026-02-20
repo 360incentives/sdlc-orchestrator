@@ -35,7 +35,14 @@ export function createRunState(ticketId: string, workingDir: string, startLayer:
 export function loadRunState(workingDir: string, ticketId: string): RunState | null {
   const path = statePath(workingDir, ticketId);
   if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, 'utf-8'));
+  const state: RunState = JSON.parse(readFileSync(path, 'utf-8'));
+  // Backfill any layers added after this state file was created (forward compatibility)
+  for (const name of ALL_LAYERS) {
+    if (!state.layers[name]) {
+      state.layers[name] = emptyLayerState();
+    }
+  }
+  return state;
 }
 
 export function saveRunState(state: RunState): void {
@@ -83,4 +90,9 @@ export function markLayerDenied(state: RunState, layer: LayerName, reason?: stri
     result: { success: false, summary: reason || 'Gate denied', sessionIds: [] },
     completedAt: new Date().toISOString(),
   });
+}
+
+export function resetLayer(state: RunState, layer: LayerName): void {
+  state.layers[layer] = emptyLayerState();
+  saveRunState(state);
 }

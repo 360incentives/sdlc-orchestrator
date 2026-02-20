@@ -3,6 +3,8 @@ import { Layer } from './base.js';
 import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
 import { OrchestratorClient } from '../client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode } from '../jira-adf.js';
 import { ConfluenceClient } from '../confluence-client.js';
 import type { ParsedAcceptanceCriterion } from '../jira-client.js';
 import type { DesignDocValidation } from '../confluence-client.js';
@@ -492,109 +494,146 @@ export class CloseLayer extends Layer {
 
     const statusLabel = output.overall_status === 'success' ? 'COMPLETED' :
       output.overall_status === 'partial' ? 'PARTIAL' : 'INCOMPLETE';
+    const statusColor = statusBadgeColor(statusLabel);
 
-    const lines = [
-      `[SDLC Orchestrator] Close phase ${statusLabel}`,
-      '',
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('[SDLC Orchestrator] Close Phase  '), adfBadge(statusLabel, statusColor)),
     ];
 
     // AC Delivery
     if (acValidation) {
-      lines.push(`Acceptance Criteria Delivery: ${acValidation.delivery_percentage}% (${acValidation.met_acs.length}/${acValidation.total_acs} met)`);
+      const pct = acValidation.delivery_percentage;
+      const pctColor: 'green' | 'yellow' | 'red' = pct === 100 ? 'green' : pct >= 80 ? 'yellow' : 'red';
+      blocks.push(
+        adfP(
+          adfBold('AC Delivery: '),
+          adfBadge(`${pct}%`, pctColor),
+          adfText(`  (${acValidation.met_acs.length}/${acValidation.total_acs} met)`),
+        ),
+      );
       if (acValidation.not_met_acs.length > 0) {
-        lines.push('Not met:');
-        for (const ac of acValidation.not_met_acs) {
-          lines.push(`  - ${ac}`);
-        }
+        blocks.push(
+          adfH3(adfText('Not Met')),
+          adfUl(acValidation.not_met_acs.map(ac => [adfText(ac)])),
+        );
       }
       if (acValidation.deferred_acs.length > 0) {
-        lines.push('Deferred:');
-        for (const ac of acValidation.deferred_acs) {
-          lines.push(`  - ${ac}`);
-        }
+        blocks.push(
+          adfH3(adfText('Deferred')),
+          adfUl(acValidation.deferred_acs.map(ac => [adfText(ac)])),
+        );
       }
       if (acValidation.untracked_acs.length > 0) {
-        lines.push('Untracked (not reviewed by agent):');
-        for (const ac of acValidation.untracked_acs) {
-          lines.push(`  - ${ac}`);
-        }
+        blocks.push(
+          adfH3(adfText('Untracked')),
+          adfUl(acValidation.untracked_acs.map(ac => [adfText(ac)])),
+        );
       }
     } else {
       const summary = output.delivery_review.ac_summary;
-      lines.push(`Acceptance Criteria: ${summary.met}/${summary.total} met, ${summary.not_met} not met, ${summary.deferred} deferred`);
+      blocks.push(
+        adfP(
+          adfBold('Acceptance Criteria: '),
+          adfText(`${summary.met}/${summary.total} met  ${summary.not_met} not met  ${summary.deferred} deferred`),
+        ),
+      );
     }
 
     if (output.delivery_review.scope_changes.length > 0) {
-      lines.push('', 'Scope Changes:');
-      for (const change of output.delivery_review.scope_changes) {
-        lines.push(`  - ${change}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Scope Changes')),
+        adfUl(output.delivery_review.scope_changes.map(c => [adfText(c)])),
+      );
     }
 
-    // Knowledge Transfer
+    // Knowledge transfer
     if (output.knowledge_transfer.decisions.length > 0) {
-      lines.push('', `Decisions Documented: ${output.knowledge_transfer.decisions.length}`);
-      for (const d of output.knowledge_transfer.decisions) {
-        lines.push(`  - ${d.title}: ${d.rationale}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Decisions Documented')),
+        adfUl(output.knowledge_transfer.decisions.map(d => [
+          adfBold(`${d.title}: `), adfText(d.rationale),
+        ])),
+      );
     }
 
     if (output.knowledge_transfer.workarounds.length > 0) {
-      lines.push('', `Workarounds: ${output.knowledge_transfer.workarounds.length}`);
-      for (const w of output.knowledge_transfer.workarounds) {
-        lines.push(`  - ${w.description}${w.technical_debt ? ' [TECH DEBT]' : ''}`);
-      }
+      blocks.push(
+        adfH3(adfText('Workarounds')),
+        adfUl(output.knowledge_transfer.workarounds.map(w => [
+          adfText(w.description),
+          ...(w.technical_debt ? [adfText('  '), adfBadge('TECH DEBT', 'yellow')] : []),
+        ])),
+      );
     }
 
     // Documentation
     if (docValidation) {
-      lines.push('', 'Confluence Documentation:');
-      lines.push(`  ADD: ${docValidation.addFound ? 'Found' : 'MISSING'}${docValidation.addUrl ? ` (${docValidation.addUrl})` : ''}`);
-      lines.push(`  ADR: ${docValidation.adrFound ? 'Found' : 'MISSING'}${docValidation.adrUrl ? ` (${docValidation.adrUrl})` : ''}`);
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Confluence Documentation')),
+        adfUl([
+          [
+            adfBold('ADD: '),
+            docValidation.addFound
+              ? (docValidation.addUrl ? adfLink('Found', docValidation.addUrl) : adfBadge('FOUND', 'green'))
+              : adfBadge('MISSING', 'red'),
+          ],
+          [
+            adfBold('ADR: '),
+            docValidation.adrFound
+              ? (docValidation.adrUrl ? adfLink('Found', docValidation.adrUrl) : adfBadge('FOUND', 'green'))
+              : adfBadge('MISSING', 'red'),
+          ],
+        ]),
+      );
     }
 
     if (output.documentation_review.missing_documentation.length > 0) {
-      lines.push('', 'Missing Documentation:');
-      for (const doc of output.documentation_review.missing_documentation) {
-        lines.push(`  - ${doc}`);
-      }
+      blocks.push(
+        adfH3(adfText('Missing Documentation')),
+        adfUl(output.documentation_review.missing_documentation.map(doc => [adfText(doc)])),
+      );
     }
 
     // Follow-up items
     if (output.follow_up_items.tickets_to_create.length > 0) {
-      lines.push('', `Follow-up Tickets: ${output.follow_up_items.tickets_to_create.length}`);
-      for (const t of output.follow_up_items.tickets_to_create) {
-        lines.push(`  - [${t.priority.toUpperCase()}] ${t.summary} (${t.type}): ${t.reason}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Follow-up Tickets (${output.follow_up_items.tickets_to_create.length})`)),
+        adfUl(output.follow_up_items.tickets_to_create.map(t => [
+          adfBadge(t.priority.toUpperCase(), t.priority === 'high' ? 'red' : t.priority === 'medium' ? 'yellow' : 'neutral'),
+          adfText(`  ${t.summary} (${t.type})  — ${t.reason}`),
+        ])),
+      );
     }
 
     if (output.follow_up_items.tech_debt_items.length > 0) {
-      lines.push('', 'Tech Debt:');
-      for (const item of output.follow_up_items.tech_debt_items) {
-        lines.push(`  - ${item}`);
-      }
+      blocks.push(
+        adfH3(adfText('Tech Debt')),
+        adfUl(output.follow_up_items.tech_debt_items.map(item => [adfText(item)])),
+      );
     }
 
     // Lessons learned
     if (output.lessons_learned.what_went_well.length > 0) {
-      lines.push('', 'What went well:');
-      for (const item of output.lessons_learned.what_went_well) {
-        lines.push(`  + ${item}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('What Went Well')),
+        adfUl(output.lessons_learned.what_went_well.map(item => [adfText(item)])),
+      );
     }
 
     if (output.lessons_learned.what_could_improve.length > 0) {
-      lines.push('', 'What could improve:');
-      for (const item of output.lessons_learned.what_could_improve) {
-        lines.push(`  - ${item}`);
-      }
+      blocks.push(
+        adfH3(adfText('What Could Improve')),
+        adfUl(output.lessons_learned.what_could_improve.map(item => [adfText(item)])),
+      );
     }
 
-    // Status
-    lines.push('', 'Issue transition: Handled by orchestrator');
-
     try {
-      await jira.addComment(epicKey, lines.join('\n'));
+      await jira.addCommentAdf(epicKey, adfDoc(...blocks));
       logger.info(`Closure summary posted to ${epicKey}`, this.name);
       return true;
     } catch (err) {

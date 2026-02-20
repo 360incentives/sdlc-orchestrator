@@ -7,6 +7,8 @@ import type { CheckSummary } from '../github-client.js';
 import { TfcClient } from '../tfc-client.js';
 import type { TfcPlanSummary } from '../tfc-client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode } from '../jira-adf.js';
 import { logger } from '../logger.js';
 import type { Step, RunContext, LayerName, LayerResult } from '../types.js';
 
@@ -38,7 +40,8 @@ export const BuildOutputSchema = z.object({
 
 export type BuildOutput = z.infer<typeof BuildOutputSchema>;
 
-const MAX_FIX_ATTEMPTS = 2;
+/** Halt the pipeline if the exact same set of failing checks appears this many times in a row. */
+const MAX_IDENTICAL_FAILURE_RUNS = 3;
 
 export class BuildLayer extends Layer {
   readonly name: LayerName = 'build';
@@ -96,6 +99,7 @@ export class BuildLayer extends Layer {
 
     const gh = new GitHubClient();
     let fixAttempts = 0;
+    let consecutiveIdenticalFailures = 0;
     const fixSessionIds: string[] = [];
     let checkSummary: CheckSummary;
     let tfcPlans: TfcPlanSummary[] = [];
@@ -133,32 +137,66 @@ export class BuildLayer extends Layer {
       }
     }
 
-    // --- Step 3: Fix failures if any ---
-    const hasGhFailures = checkSummary.failed > 0;
-    const hasTfcErrors = tfcPlans.some(p => p.status === 'errored');
-
-    while ((hasGhFailures || hasTfcErrors) && fixAttempts < MAX_FIX_ATTEMPTS) {
+    // --- Step 3: Fix loop — keep fixing until CI passes or same failures repeat too many times ---
+    while (checkSummary.failed > 0 || tfcPlans.some(p => p.status === 'errored')) {
       fixAttempts++;
-      logger.info(`Fix attempt ${fixAttempts}/${MAX_FIX_ATTEMPTS}...`, this.name);
+
+      // Snapshot the current failure set before launching the fix
+      const failedBefore = checkSummary.checks
+        .filter(c => c.state === 'FAILURE' || c.state === 'ERROR')
+        .map(c => c.name)
+        .sort()
+        .join('\x00');
+
+      logger.info(
+        `Fix attempt ${fixAttempts} — ${checkSummary.failed} failing check(s), ${consecutiveIdenticalFailures}/${MAX_IDENTICAL_FAILURE_RUNS} identical runs`,
+        this.name,
+      );
 
       const fixResult = await this.launchFixSession(client, context, repoName, branch ?? '', checkSummary, tfcPlans);
       if (fixResult.sessionId) {
         fixSessionIds.push(fixResult.sessionId);
       }
 
-      if (!fixResult.success) {
-        logger.warn('Fix session failed', this.name);
-        break;
-      }
-
-      // Re-poll checks after fix
+      // Re-poll checks after fix (always, regardless of whether the agent session succeeded)
       logger.info('Re-checking CI after fix...', this.name);
       checkSummary = await gh.waitForChecks(repoName, prNumber);
       this.logCheckSummary(checkSummary);
 
-      if (checkSummary.failed === 0) {
-        logger.info('All GitHub checks now passing', this.name);
+      if (checkSummary.failed === 0 && !tfcPlans.some(p => p.status === 'errored')) {
+        logger.info('All checks now passing!', this.name);
         break;
+      }
+
+      // Compare failure set after fix to before
+      const failedAfter = checkSummary.checks
+        .filter(c => c.state === 'FAILURE' || c.state === 'ERROR')
+        .map(c => c.name)
+        .sort()
+        .join('\x00');
+
+      if (failedAfter === failedBefore) {
+        consecutiveIdenticalFailures++;
+        logger.warn(
+          `Fix attempt ${fixAttempts}: same failures persisted (${consecutiveIdenticalFailures}/${MAX_IDENTICAL_FAILURE_RUNS})`,
+          this.name,
+        );
+        if (consecutiveIdenticalFailures >= MAX_IDENTICAL_FAILURE_RUNS) {
+          logger.warn(
+            `Same failures repeated ${MAX_IDENTICAL_FAILURE_RUNS} times in a row — halting pipeline`,
+            this.name,
+          );
+          break;
+        }
+      } else {
+        // Progress was made — reset the stuck counter and keep going
+        const prevCount = failedBefore.split('\x00').filter(Boolean).length;
+        const currCount = failedAfter.split('\x00').filter(Boolean).length;
+        logger.info(
+          `Fix made progress: ${prevCount} → ${currCount} failing check(s) — resetting stuck counter`,
+          this.name,
+        );
+        consecutiveIdenticalFailures = 0;
       }
     }
 
@@ -197,6 +235,9 @@ export class BuildLayer extends Layer {
     if (fixAttempts > 0) {
       summaryParts.push(`${fixAttempts} fix attempt(s)`);
     }
+    if (consecutiveIdenticalFailures >= MAX_IDENTICAL_FAILURE_RUNS) {
+      summaryParts.push(`halted: same failures repeated ${MAX_IDENTICAL_FAILURE_RUNS}x`);
+    }
 
     const durationMs = Date.now() - startTime;
 
@@ -213,7 +254,7 @@ export class BuildLayer extends Layer {
     };
 
     return {
-      success: overallStatus !== 'fail',
+      success: overallStatus === 'pass',
       summary: summaryParts.join(', '),
       sessionIds: fixSessionIds,
       artifacts: {
@@ -342,29 +383,43 @@ export class BuildLayer extends Layer {
 
     const jira = new JiraClient(jiraConfig);
 
-    const lines = [
-      `[SDLC Orchestrator] Build phase ${status === 'pass' ? 'PASSED' : 'FAILED'}`,
-      '',
-      `PR: ${prUrl}`,
-      `Summary: ${summary}`,
+    const isPass = status === 'pass';
+    const badgeLabel = isPass ? 'PASSED' : 'FAILED';
+    const badgeColor = isPass ? 'green' : 'red';
+
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('[SDLC Orchestrator] Build Phase  '), adfBadge(badgeLabel, badgeColor)),
+      adfP(
+        adfBold('PR: '),
+        prUrl.startsWith('http') ? adfLink(prUrl, prUrl) : adfText(prUrl),
+      ),
+      adfP(adfBold('Summary: '), adfText(summary)),
     ];
 
     if (ghChecks.length > 0) {
-      lines.push('', 'GitHub Actions:');
-      for (const c of ghChecks) {
-        lines.push(`- ${c.name}: ${c.status}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('GitHub Actions')),
+        adfUl(ghChecks.map(c => [
+          adfText(`${c.name}  `),
+          adfBadge(c.status.toUpperCase(), statusBadgeColor(c.status)),
+        ])),
+      );
     }
 
     if (tfcPlans.length > 0) {
-      lines.push('', 'Terraform Cloud Plans:');
-      for (const p of tfcPlans) {
-        lines.push(`- ${p.organization}/${p.workspace}: ${p.status}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Terraform Cloud Plans')),
+        adfUl(tfcPlans.map(p => [
+          adfText(`${p.organization}/${p.workspace}  `),
+          adfBadge(p.status.toUpperCase(), statusBadgeColor(p.status)),
+        ])),
+      );
     }
 
     try {
-      await jira.addComment(context.ticketId, lines.join('\n'));
+      await jira.addCommentAdf(context.ticketId, adfDoc(...blocks));
       logger.info(`Jira comment posted to ${context.ticketId}`, this.name);
     } catch (err) {
       logger.warn(`Failed to comment on ${context.ticketId}: ${err instanceof Error ? err.message : err}`, this.name);

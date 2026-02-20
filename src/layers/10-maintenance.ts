@@ -3,6 +3,8 @@ import { Layer } from './base.js';
 import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
 import { OrchestratorClient } from '../client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode } from '../jira-adf.js';
 import { UnleashClient } from '../unleash-client.js';
 import type { RolloutStatus } from '../unleash-client.js';
 import { logger } from '../logger.js';
@@ -325,75 +327,102 @@ export class MaintenanceLayer extends Layer {
   ): Promise<boolean> {
     if (!output) return false;
 
-    const healthIcon = output.overall_health === 'healthy' ? 'HEALTHY' :
+    const healthLabel = output.overall_health === 'healthy' ? 'HEALTHY' :
       output.overall_health === 'degraded' ? 'DEGRADED' : 'CRITICAL';
+    const healthColor = statusBadgeColor(healthLabel);
 
-    const lines = [
-      `[SDLC Orchestrator] Maintenance report — ${healthIcon}`,
-      '',
+    const blocks: AdfBlockNode[] = [
+      adfH2(adfText('[SDLC Orchestrator] Maintenance Report  '), adfBadge(healthLabel, healthColor)),
     ];
 
     // Dependency audit
     const audit = output.dependency_audit;
-    lines.push(`Dependencies: ${audit.total_dependencies} checked`);
-    if (audit.vulnerabilities.length > 0) {
-      lines.push(`Vulnerabilities: ${audit.critical_count} critical, ${audit.high_count} high, ${audit.medium_count} medium, ${audit.low_count} low`);
-      const critAndHigh = audit.vulnerabilities.filter(v => v.severity === 'critical' || v.severity === 'high');
-      if (critAndHigh.length > 0) {
-        lines.push('Top vulnerabilities:');
-        for (const v of critAndHigh.slice(0, 5)) {
-          lines.push(`  - [${v.severity.toUpperCase()}] ${v.package_name}@${v.current_version}: ${v.description}${v.fixed_version ? ` (fix: ${v.fixed_version})` : ''}`);
-        }
-      }
-    } else {
-      lines.push('No dependency vulnerabilities found');
+    blocks.push(
+      adfH3(adfText('Dependencies')),
+      adfP(
+        adfBold(`${audit.total_dependencies} checked  `),
+        audit.vulnerabilities.length > 0
+          ? adfText(`${audit.critical_count} critical  ${audit.high_count} high  ${audit.medium_count} medium  ${audit.low_count} low`)
+          : adfBadge('NO VULNERABILITIES', 'green'),
+      ),
+    );
+    const critHighVulns = audit.vulnerabilities.filter(v => v.severity === 'critical' || v.severity === 'high');
+    if (critHighVulns.length > 0) {
+      blocks.push(
+        adfUl(critHighVulns.slice(0, 5).map(v => [
+          adfBadge(v.severity.toUpperCase(), v.severity === 'critical' ? 'red' : 'yellow'),
+          adfText(`  ${v.package_name}@${v.current_version}: ${v.description}`),
+          ...(v.fixed_version ? [adfText(`  (fix: ${v.fixed_version})`)] : []),
+        ])),
+      );
     }
 
     // Code hygiene
     const hygiene = output.code_hygiene;
     if (hygiene.total_markers > 0) {
-      lines.push('', `Code markers: ${hygiene.total_markers} total (${hygiene.by_type.todo} TODO, ${hygiene.by_type.fixme} FIXME, ${hygiene.by_type.hack} HACK, ${hygiene.by_type.deprecated} deprecated)`);
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Code Hygiene')),
+        adfP(
+          adfBold(`${hygiene.total_markers} markers  `),
+          adfText(`${hygiene.by_type.todo} TODO  ${hygiene.by_type.fixme} FIXME  ${hygiene.by_type.hack} HACK  ${hygiene.by_type.deprecated} deprecated`),
+        ),
+      );
       const highPriority = hygiene.items.filter(i => i.priority === 'high');
       if (highPriority.length > 0) {
-        lines.push('High priority:');
-        for (const item of highPriority.slice(0, 5)) {
-          lines.push(`  - [${item.type.toUpperCase()}] ${item.file_path}${item.line_number ? `:${item.line_number}` : ''}: ${item.text}`);
-        }
+        blocks.push(
+          adfUl(highPriority.slice(0, 5).map(item => [
+            adfBadge(item.type.toUpperCase(), 'yellow'),
+            adfText(`  ${item.file_path}${item.line_number ? `:${item.line_number}` : ''}  ${item.text}`),
+          ])),
+        );
       }
     }
 
     // Known issues
     if (output.known_issues.length > 0) {
-      lines.push('', `Known Issues: ${output.known_issues.length}`);
-      for (const issue of output.known_issues) {
-        lines.push(`  - [${issue.severity.toUpperCase()}] ${issue.title}: ${issue.description}`);
-        if (issue.workaround) {
-          lines.push(`    Workaround: ${issue.workaround}`);
-        }
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Known Issues (${output.known_issues.length})`)),
+        adfUl(output.known_issues.map(issue => {
+          const nodes = [
+            adfBadge(issue.severity.toUpperCase(), issue.severity === 'critical' ? 'red' : 'yellow'),
+            adfText(`  ${issue.title}: ${issue.description}`),
+            ...(issue.workaround ? [adfText(`  — Workaround: ${issue.workaround}`)] : []),
+          ];
+          return nodes;
+        })),
+      );
     }
 
     // Security findings
     if (output.security_findings.length > 0) {
-      lines.push('', `Security Findings: ${output.security_findings.length}`);
-      for (const f of output.security_findings.slice(0, 5)) {
-        lines.push(`  - [${f.severity.toUpperCase()}] ${f.category}: ${f.description}`);
-        lines.push(`    Remediation: ${f.remediation}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Security Findings (${output.security_findings.length})`)),
+        adfUl(output.security_findings.slice(0, 5).map(f => [
+          adfBadge(f.severity.toUpperCase(), f.severity === 'critical' ? 'red' : 'yellow'),
+          adfText(`  ${f.category}: ${f.description}  — ${f.remediation}`),
+        ])),
+      );
     }
 
     // Feature flag status
     if (flagStatus) {
-      lines.push('', `Feature Flag: ${flagStatus.flagKey}`);
-      for (const [env, rollout] of Object.entries(flagStatus.environments)) {
-        const icon = rollout.enabled ? (rollout.rolloutPercentage === 100 ? '+' : '~') : '!';
-        lines.push(`  ${icon} ${env}: ${rollout.enabled ? 'enabled' : 'disabled'} (${rollout.rolloutPercentage}%)`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Feature Flag: ${flagStatus.flagKey}`)),
+        adfUl(Object.entries(flagStatus.environments).map(([env, rollout]) => {
+          const color = rollout.enabled ? (rollout.rolloutPercentage === 100 ? 'green' : 'yellow') : 'neutral';
+          return [
+            adfBold(`${env}:  `),
+            adfBadge(rollout.enabled ? 'ENABLED' : 'DISABLED', color),
+            adfText(`  ${rollout.rolloutPercentage}%`),
+          ];
+        })),
+      );
       if (flagStatus.issues.length > 0) {
-        lines.push('Flag issues:');
-        for (const issue of flagStatus.issues) {
-          lines.push(`  - ${issue}`);
-        }
+        blocks.push(adfUl(flagStatus.issues.map(issue => [adfText(issue)])));
       }
     }
 
@@ -401,25 +430,31 @@ export class MaintenanceLayer extends Layer {
     const missingDocs = output.documentation_status.filter(d => !d.exists);
     const staleDocs = output.documentation_status.filter(d => d.exists && !d.current);
     if (missingDocs.length > 0 || staleDocs.length > 0) {
-      lines.push('', 'Documentation:');
-      for (const d of missingDocs) {
-        lines.push(`  - MISSING: ${d.doc_type} — ${d.notes}`);
-      }
-      for (const d of staleDocs) {
-        lines.push(`  - STALE: ${d.doc_type} — ${d.notes}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText('Documentation')),
+        adfUl([
+          ...missingDocs.map(d => [adfBadge('MISSING', 'red'), adfText(`  ${d.doc_type} — ${d.notes}`)]),
+          ...staleDocs.map(d => [adfBadge('STALE', 'yellow'), adfText(`  ${d.doc_type} — ${d.notes}`)]),
+        ]),
+      );
     }
 
     // Recommended actions
     if (output.recommended_actions.length > 0) {
-      lines.push('', `Recommended Actions: ${output.recommended_actions.length}`);
-      for (const action of output.recommended_actions) {
-        lines.push(`  - [${action.priority.toUpperCase()}/${action.category}] ${action.title}: ${action.description}${action.effort_estimate ? ` (effort: ${action.effort_estimate})` : ''}`);
-      }
+      blocks.push(
+        adfRule(),
+        adfH3(adfText(`Recommended Actions (${output.recommended_actions.length})`)),
+        adfUl(output.recommended_actions.map(action => [
+          adfBadge(action.priority.toUpperCase(), action.priority === 'high' ? 'red' : action.priority === 'medium' ? 'yellow' : 'neutral'),
+          adfText(`  [${action.category}] ${action.title}: ${action.description}`),
+          ...(action.effort_estimate ? [adfText(`  (effort: ${action.effort_estimate})`)] : []),
+        ])),
+      );
     }
 
     try {
-      await jira.addComment(epicKey, lines.join('\n'));
+      await jira.addCommentAdf(epicKey, adfDoc(...blocks));
       logger.info(`Maintenance report posted to ${epicKey}`, this.name);
       return true;
     } catch (err) {

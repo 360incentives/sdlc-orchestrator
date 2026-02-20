@@ -1,4 +1,8 @@
 import type { JiraConfig } from './types.js';
+import { globalRateLimiter } from './security/validators.js';
+import { sanitizeForExternalApi } from './security/validators.js';
+import { logger } from './logger.js';
+import type { AdfDoc } from './jira-adf.js';
 
 export interface JiraIssue {
   key: string;
@@ -30,6 +34,7 @@ export interface EpicValidation {
   hasComponents: boolean;
   hasLabels: boolean;
   hasTShirtSize: boolean;
+  hasRisks: boolean;
   storyCount: number;
   stories: { key: string; summary: string }[];
   issues: string[];
@@ -40,6 +45,9 @@ export interface EpicValidation {
  * Uses the same credentials from sdlc.config.json.
  */
 export class JiraClient {
+  // Rate limit: 60 calls per minute
+  private readonly RATE_LIMIT_PER_MINUTE = 60;
+  
   private baseUrl: string;
   private authHeader: string;
 
@@ -49,6 +57,9 @@ export class JiraClient {
   }
 
   private async get(path: string): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('jira', this.RATE_LIMIT_PER_MINUTE);
+    
     const res = await fetch(`${this.baseUrl}${path}`, {
       headers: {
         Authorization: this.authHeader,
@@ -62,6 +73,9 @@ export class JiraClient {
   }
 
   private async post(path: string, body: unknown): Promise<unknown> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('jira', this.RATE_LIMIT_PER_MINUTE);
+    
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: 'POST',
       headers: {
@@ -81,6 +95,9 @@ export class JiraClient {
   }
 
   private async put(path: string, body: unknown): Promise<void> {
+    // Enforce rate limiting
+    globalRateLimiter.enforceRateLimit('jira', this.RATE_LIMIT_PER_MINUTE);
+    
     const res = await fetch(`${this.baseUrl}${path}`, {
       method: 'PUT',
       headers: {
@@ -97,14 +114,22 @@ export class JiraClient {
 
   /**
    * Add a comment to a Jira issue using Atlassian Document Format (ADF).
+   * Sanitizes content before posting to remove internal paths and sensitive data.
    */
   async addComment(issueKey: string, bodyText: string): Promise<void> {
+    // Sanitize content before posting to Jira
+    const sanitized = sanitizeForExternalApi(bodyText, process.cwd());
+    
+    if (sanitized !== bodyText) {
+      logger.debug('Sanitized Jira comment content', 'security');
+    }
+    
     // Convert plain text to ADF paragraph
     const adfBody = {
       body: {
         version: 1,
         type: 'doc',
-        content: bodyText.split('\n\n').map(paragraph => ({
+        content: sanitized.split('\n\n').map(paragraph => ({
           type: 'paragraph',
           content: paragraph.split('\n').flatMap((line, i, arr) => {
             const nodes: unknown[] = [{ type: 'text', text: line }];
@@ -117,6 +142,32 @@ export class JiraClient {
       },
     };
     await this.post(`/rest/api/3/issue/${issueKey}/comment`, adfBody);
+  }
+
+  /**
+   * Add a comment using a pre-built ADF document.
+   * Recursively sanitizes all text node values before posting.
+   */
+  async addCommentAdf(issueKey: string, doc: AdfDoc): Promise<void> {
+    const sanitized = this.sanitizeAdfNode(doc) as AdfDoc;
+    await this.post(`/rest/api/3/issue/${issueKey}/comment`, { body: sanitized });
+  }
+
+  /**
+   * Recursively walk an ADF node tree and sanitize all text string values.
+   */
+  private sanitizeAdfNode(node: unknown): unknown {
+    if (node === null || node === undefined) return node;
+    if (typeof node === 'string') return sanitizeForExternalApi(node, process.cwd());
+    if (Array.isArray(node)) return node.map(item => this.sanitizeAdfNode(item));
+    if (typeof node === 'object') {
+      const result: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+        result[key] = this.sanitizeAdfNode(value);
+      }
+      return result;
+    }
+    return node;
   }
 
   /**
@@ -312,6 +363,13 @@ export class JiraClient {
       issues.push('Epic is missing T-Shirt size (customfield_12300)');
     }
 
+    // Check that the epic description contains at least one identified risk (R-1 pattern or risk keyword)
+    const descText = epic.fields.description ? extractTextFromAdf(epic.fields.description) : '';
+    const hasRisks = /\bR-\d+\b/.test(descText) || /\brisk[s]?\b/i.test(descText);
+    if (!hasRisks) {
+      issues.push('Epic description is missing risk identification (no R-1/R-2... entries or risk section found)');
+    }
+
     if (stories.length === 0) {
       issues.push('No Stories created under the epic');
     }
@@ -330,6 +388,7 @@ export class JiraClient {
       hasComponents,
       hasLabels,
       hasTShirtSize,
+      hasRisks,
       storyCount: stories.length,
       stories: stories.map(s => ({ key: s.key, summary: s.fields.summary ?? '' })),
       issues,
@@ -449,6 +508,11 @@ export class JiraClient {
    * Parse acceptance criteria from a Story's customfield_10203 field.
    * The field can be ADF (Atlassian Document Format) or plain text.
    * Extracts Given/When/Then patterns and returns structured AC list.
+   *
+   * Supports two formats:
+   *   1. Legacy prefix format:  "*AC-1:*\n*Given* ...\n*When* ...\n*Then* ..."
+   *   2. Prefix-free format:    "*Given* ...\n*When* ...\n*Then* ..."  (blank line between criteria)
+   * Sequential AC IDs (AC-1, AC-2, ...) are always assigned internally regardless of format.
    */
   parseAcceptanceCriteria(storyKey: string, acField: unknown): ParsedAcceptanceCriterion[] {
     const text = this.extractTextFromAcField(acField);
@@ -456,49 +520,67 @@ export class JiraClient {
 
     const results: ParsedAcceptanceCriterion[] = [];
 
-    // Split into individual AC blocks. Common patterns:
-    // "AC-1:" or "*AC-1:*" or "## AC-1" or numbered "1." blocks with Given/When/Then
-    const acBlocks = text.split(/(?=\*?AC-\d+\*?[:\s])|(?=#{1,3}\s*AC-\d+)/i);
+    // --- Format 1: legacy AC-N prefix ("AC-1:" or "*AC-1:*" or "## AC-1") ---
+    if (/\*?AC-\d+\*?[:\s]/i.test(text) || /#{1,3}\s*AC-\d+/i.test(text)) {
+      const acBlocks = text.split(/(?=\*?AC-\d+\*?[:\s])|(?=#{1,3}\s*AC-\d+)/i);
+      let seq = 1;
+      for (const block of acBlocks) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        if (!/\*?AC-\d+\*?/i.test(trimmed)) continue;
 
-    for (const block of acBlocks) {
-      const trimmed = block.trim();
-      if (!trimmed) continue;
+        const givenMatch = trimmed.match(/\*?Given\*?\s+(.+?)(?=\*?When\*?\s|\*?Then\*?\s|$)/is);
+        const whenMatch = trimmed.match(/\*?When\*?\s+(.+?)(?=\*?Then\*?\s|$)/is);
+        const thenMatch = trimmed.match(/\*?Then\*?\s+(.+?)$/is);
 
-      // Extract AC ID
-      const idMatch = trimmed.match(/\*?AC-(\d+)\*?/i);
-      const acId = idMatch ? `AC-${idMatch[1]}` : null;
-      if (!acId) continue;
-
-      // Extract Given/When/Then
-      const givenMatch = trimmed.match(/\*?Given\*?\s+(.+?)(?=\*?When\*?\s|\*?Then\*?\s|$)/is);
-      const whenMatch = trimmed.match(/\*?When\*?\s+(.+?)(?=\*?Then\*?\s|$)/is);
-      const thenMatch = trimmed.match(/\*?Then\*?\s+(.+?)$/is);
-
-      results.push({
-        story_key: storyKey,
-        ac_id: acId,
-        given: givenMatch?.[1]?.trim() ?? '',
-        when: whenMatch?.[1]?.trim() ?? '',
-        then: thenMatch?.[1]?.trim() ?? '',
-      });
+        results.push({
+          story_key: storyKey,
+          ac_id: `AC-${seq++}`,
+          given: givenMatch?.[1]?.trim() ?? '',
+          when: whenMatch?.[1]?.trim() ?? '',
+          then: thenMatch?.[1]?.trim() ?? '',
+        });
+      }
+      if (results.length > 0) return results;
     }
 
-    // If no AC-N blocks found, try to parse as a single checklist
-    if (results.length === 0) {
-      const checklistItems = text.split(/\n/).filter(l => l.match(/^\s*\*?\s*\[[\sx]\]/i));
-      let idx = 1;
-      for (const item of checklistItems) {
-        const desc = item.replace(/^\s*\*?\s*\[[\sx]\]\s*/i, '').trim();
-        if (desc) {
-          results.push({
-            story_key: storyKey,
-            ac_id: `AC-${idx}`,
-            given: '',
-            when: '',
-            then: desc,
-          });
-          idx++;
-        }
+    // --- Format 2: prefix-free Given/When/Then blocks (blank line between criteria) ---
+    if (/\bGiven\b/i.test(text)) {
+      // Split on blank lines that precede a "Given" keyword
+      const blocks = text.split(/\n\s*\n/).filter(b => b.trim());
+      let seq = 1;
+      for (const block of blocks) {
+        const trimmed = block.trim();
+        if (!trimmed) continue;
+        const givenMatch = trimmed.match(/\*?Given\*?\s+(.+?)(?=\*?When\*?\s|\*?Then\*?\s|$)/is);
+        const whenMatch = trimmed.match(/\*?When\*?\s+(.+?)(?=\*?Then\*?\s|$)/is);
+        const thenMatch = trimmed.match(/\*?Then\*?\s+(.+?)$/is);
+        if (!givenMatch && !whenMatch && !thenMatch) continue;
+
+        results.push({
+          story_key: storyKey,
+          ac_id: `AC-${seq++}`,
+          given: givenMatch?.[1]?.trim() ?? '',
+          when: whenMatch?.[1]?.trim() ?? '',
+          then: thenMatch?.[1]?.trim() ?? '',
+        });
+      }
+      if (results.length > 0) return results;
+    }
+
+    // --- Format 3: plain checklist (checkbox items, e.g. epic-level ACs) ---
+    const checklistItems = text.split(/\n/).filter(l => l.match(/^\s*\*?\s*\[[\sx]\]/i));
+    let idx = 1;
+    for (const item of checklistItems) {
+      const desc = item.replace(/^\s*\*?\s*\[[\sx]\]\s*/i, '').trim();
+      if (desc) {
+        results.push({
+          story_key: storyKey,
+          ac_id: `AC-${idx++}`,
+          given: '',
+          when: '',
+          then: desc,
+        });
       }
     }
 
@@ -524,21 +606,29 @@ export class JiraClient {
    * Recursively extract plain text from an ADF node.
    */
   private extractTextFromAdf(node: unknown): string {
-    if (!node || typeof node !== 'object') return '';
-    const n = node as Record<string, unknown>;
-
-    if (n.type === 'text' && typeof n.text === 'string') {
-      return n.text;
-    }
-
-    if (n.type === 'hardBreak') {
-      return '\n';
-    }
-
-    if (Array.isArray(n.content)) {
-      return n.content.map(child => this.extractTextFromAdf(child)).join('');
-    }
-
-    return '';
+    return extractTextFromAdf(node);
   }
+}
+
+/**
+ * Recursively extract plain text from a Jira Atlassian Document Format (ADF) node.
+ * Use this when reading `issue.fields.description` which is ADF JSON, not a plain string.
+ */
+export function extractTextFromAdf(node: unknown): string {
+  if (!node || typeof node !== 'object') return '';
+  const n = node as Record<string, unknown>;
+
+  if (n.type === 'text' && typeof n.text === 'string') {
+    return n.text;
+  }
+
+  if (n.type === 'hardBreak') {
+    return '\n';
+  }
+
+  if (Array.isArray(n.content)) {
+    return n.content.map(child => extractTextFromAdf(child)).join('');
+  }
+
+  return '';
 }

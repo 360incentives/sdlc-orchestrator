@@ -34,13 +34,17 @@ export class OrchestratorClient {
     return this.hld.getSession(sessionId);
   }
 
-  async waitForSessionComplete(sessionId: string, pollIntervalMs = 3000): Promise<Session> {
+  async waitForSessionComplete(sessionId: string, pollIntervalMs = 3000, maxWaitMs?: number): Promise<Session> {
     const terminalStatuses = new Set(['completed', 'failed', 'interrupted', 'discarded']);
+    const startTime = Date.now();
 
     while (true) {
       const session = await this.hld.getSession(sessionId);
       if (terminalStatuses.has(session.status)) {
         return session;
+      }
+      if (maxWaitMs !== undefined && Date.now() - startTime > maxWaitMs) {
+        throw new Error(`Session ${sessionId} did not complete within ${Math.round(maxWaitMs / 60000)}min (status: ${session.status})`);
       }
       await sleep(pollIntervalMs);
     }

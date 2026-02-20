@@ -4,6 +4,7 @@ export const LAYER_NAMES = [
   'design',
   'development',
   'build',
+  'ci-pipeline',
   'test',
   'deploy',
   'release',

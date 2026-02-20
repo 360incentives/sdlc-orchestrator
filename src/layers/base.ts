@@ -120,7 +120,7 @@ export abstract class Layer {
     };
 
     // Only set permissionPromptTool if an MCP approval server is configured
-    if (defaults.permissionPromptTool) {
+    if (defaults.permissionPromptTool && defaults.permissionPromptTool.trim() !== '') {
       request.permissionPromptTool = defaults.permissionPromptTool;
     }
 
@@ -176,8 +176,12 @@ export abstract class Layer {
     } catch (validationError) {
       logger.warn(`Output validation failed: ${validationError instanceof Error ? validationError.message : validationError}`, this.name);
 
-      // Continue the session asking for reformatted output
-      validatedOutput = await this.retryValidation(client, sessionId);
+      // Continue the session asking for reformatted output, passing the error details
+      validatedOutput = await this.retryValidation(
+        client,
+        sessionId,
+        validationError instanceof Error ? validationError : undefined,
+      );
     }
 
     // Guard: fail if structured output was required but not produced
@@ -211,8 +215,11 @@ export abstract class Layer {
     };
   }
 
-  private async retryValidation(client: OrchestratorClient, sessionId: string): Promise<unknown> {
-    const retryQuery = `Your previous output could not be parsed as valid structured JSON. Please output ONLY a JSON object (no markdown fences, no extra text) matching the required schema. Include all fields from your analysis.`;
+  private async retryValidation(client: OrchestratorClient, sessionId: string, validationError?: Error): Promise<unknown> {
+    const errorDetails = validationError
+      ? `\n\nValidation error details:\n${validationError.message}`
+      : '';
+    const retryQuery = `Your previous output could not be parsed as valid structured JSON or failed schema validation.${errorDetails}\n\nPlease output ONLY a JSON object (no markdown fences, no extra text) matching the required schema. Include all required fields from your analysis.`;
 
     logger.info('Continuing session for output reformatting...', this.name);
 
@@ -272,16 +279,6 @@ function buildAtlassianMcpServer(
   };
 }
 
-export function extractLastAssistantContent(messages: any[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role === 'assistant' && msg.content) {
-      return msg.content;
-    }
-  }
-  return '';
-}
-
 export function tryParseJson(text: string): unknown | undefined {
   // Try to find JSON in the text — handle markdown fences
   const fenceMatch = text.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/);
@@ -302,4 +299,33 @@ export function tryParseJson(text: string): unknown | undefined {
     }
     return undefined;
   }
+}
+
+export function extractLastAssistantContent(messages: unknown[]): string {
+  const candidates: string[] = [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i] as Record<string, unknown>;
+    if (msg.role !== 'assistant') continue;
+    const content: string =
+      typeof msg.content === 'string'
+        ? msg.content
+        : Array.isArray(msg.content)
+          ? (msg.content as unknown[])
+              .map((c: unknown) => {
+                if (typeof c === 'string') return c;
+                const block = c as Record<string, unknown>;
+                return typeof block?.text === 'string' ? block.text : '';
+              })
+              .join('')
+          : '';
+    if (!content) continue;
+    candidates.push(content);
+    if (candidates.length >= 10) break;
+  }
+  // Prefer the most recent message that contains parseable JSON
+  for (const c of candidates) {
+    if (tryParseJson(c) !== undefined) return c;
+  }
+  // Fallback: return the most recent assistant message
+  return candidates[0] ?? '';
 }

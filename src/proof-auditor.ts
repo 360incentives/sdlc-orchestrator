@@ -22,7 +22,7 @@ export class ProofAuditor {
     // --- Layer-specific checks ---
     switch (layerName) {
       case 'initiation':
-        this.auditInitiation(result, proof, issues, warnings);
+        this.auditInitiation(result, proof, issues, warnings, _context);
         break;
       case 'planning':
         this.auditPlanning(result, proof, issues, warnings);
@@ -36,8 +36,11 @@ export class ProofAuditor {
       case 'build':
         this.auditBuild(result, proof, issues, warnings);
         break;
+      case 'ci-pipeline':
+        this.auditCiPipeline(result, proof, issues, warnings);
+        break;
       case 'test':
-        this.auditTest(result, proof, issues, warnings);
+        this.auditTest(result, proof, issues, warnings, _context);
         break;
       case 'deploy':
         this.auditDeploy(result, proof, issues, warnings);
@@ -94,6 +97,7 @@ export class ProofAuditor {
     proof: ProofAuditCheck[],
     issues: string[],
     warnings: string[],
+    context: RunContext,
   ): void {
     const output = result.artifacts?.validatedOutput as Record<string, unknown> | undefined;
 
@@ -148,6 +152,22 @@ export class ProofAuditor {
       if (!hasStories) {
         warnings.push('Initiation did not create any Jira stories');
       }
+
+      // Verify all child stories are in the correct project (same as the epic)
+      const expectedProject = context.ticketId.split('-')[0];
+      const childIssueProblems = jiraValidation.childIssueProblems as string[] | undefined;
+      const wrongProjectProblems = (childIssueProblems ?? []).filter(p => p.includes('expected'));
+      const allStoriesCorrectProject = wrongProjectProblems.length === 0;
+      proof.push({
+        check: 'initiation:stories-correct-project',
+        passed: allStoriesCorrectProject,
+        evidence: allStoriesCorrectProject
+          ? `All stories in correct project (${expectedProject})`
+          : `Stories in wrong project: ${wrongProjectProblems.join('; ')}`,
+      });
+      if (!allStoriesCorrectProject) {
+        issues.push(`Stories were created in the wrong Jira project (expected ${expectedProject}): ${wrongProjectProblems.join('; ')}`);
+      }
     }
   }
 
@@ -171,7 +191,7 @@ export class ProofAuditor {
       return;
     }
 
-    // ADR should be published to Confluence
+    // ADR should be published to Confluence in the ID space
     const confluenceValidation = result.artifacts?.confluenceValidation as Record<string, unknown> | undefined;
     if (confluenceValidation) {
       const adrPublished = confluenceValidation.adrPublished === true;
@@ -184,6 +204,22 @@ export class ProofAuditor {
       });
       if (!adrPublished) {
         issues.push('Planning ADR was not published to Confluence');
+      }
+
+      // Verify the ADR is in the ID space (not EA or anywhere else)
+      const pageUrl = confluenceValidation.pageUrl as string | undefined;
+      if (adrPublished && pageUrl) {
+        const inIdSpace = pageUrl.includes('/spaces/ID/');
+        proof.push({
+          check: 'planning:adr-in-id-space',
+          passed: inIdSpace,
+          evidence: inIdSpace
+            ? `ADR is in the ID space: ${pageUrl}`
+            : `ADR is NOT in the ID space: ${pageUrl}`,
+        });
+        if (!inIdSpace) {
+          issues.push(`ADR was published to the wrong Confluence space — URL must contain /spaces/ID/ but got: ${pageUrl}`);
+        }
       }
     } else {
       warnings.push('No Confluence validation data — cannot verify ADR publication');
@@ -210,7 +246,7 @@ export class ProofAuditor {
       return;
     }
 
-    // ADD should be published
+    // ADD should be published to Confluence in the ID space
     const confluenceValidation = result.artifacts?.confluenceValidation as Record<string, unknown> | undefined;
     if (confluenceValidation) {
       const addPublished = confluenceValidation.addPublished === true;
@@ -223,6 +259,22 @@ export class ProofAuditor {
       });
       if (!addPublished) {
         issues.push('Design ADD was not published to Confluence');
+      }
+
+      // Verify the ADD is in the ID space (not EA or anywhere else)
+      const pageUrl = confluenceValidation.pageUrl as string | undefined;
+      if (addPublished && pageUrl) {
+        const inIdSpace = pageUrl.includes('/spaces/ID/');
+        proof.push({
+          check: 'design:add-in-id-space',
+          passed: inIdSpace,
+          evidence: inIdSpace
+            ? `ADD is in the ID space: ${pageUrl}`
+            : `ADD is NOT in the ID space: ${pageUrl}`,
+        });
+        if (!inIdSpace) {
+          issues.push(`ADD was published to the wrong Confluence space — URL must contain /spaces/ID/ but got: ${pageUrl}`);
+        }
       }
     } else {
       warnings.push('No Confluence validation data — cannot verify ADD publication');
@@ -397,6 +449,74 @@ export class ProofAuditor {
     });
   }
 
+  // ── CI Pipeline ─────────────────────────────────────────────────
+
+  private auditCiPipeline(
+    result: LayerResult,
+    proof: ProofAuditCheck[],
+    issues: string[],
+    warnings: string[],
+  ): void {
+    const ciValidation = result.artifacts?.ciPipelineValidation as Record<string, unknown> | undefined;
+    if (!ciValidation) {
+      issues.push('CI Pipeline produced no validation data');
+      proof.push({
+        check: 'ci-pipeline:has-validation',
+        passed: false,
+        evidence: 'No ciPipelineValidation in artifacts',
+      });
+      return;
+    }
+
+    // Pipeline file should have been created
+    const pipelineFile = ciValidation.pipelineFile as string | undefined;
+    const hasPipelineFile = !!pipelineFile && pipelineFile.length > 0;
+    proof.push({
+      check: 'ci-pipeline:pipeline-file-created',
+      passed: hasPipelineFile,
+      evidence: hasPipelineFile ? `Pipeline file: ${pipelineFile}` : 'No pipeline file reported',
+    });
+    if (!hasPipelineFile) {
+      issues.push('CI Pipeline did not create a pipeline YAML file');
+    }
+
+    // CI run should have completed
+    const ciRunStatus = ciValidation.ciRunStatus as string | undefined;
+    const ciCompleted = ciRunStatus === 'success' || ciRunStatus === 'failure';
+    proof.push({
+      check: 'ci-pipeline:ci-run-completed',
+      passed: ciCompleted,
+      evidence: `CI run status: ${ciRunStatus ?? 'unknown'}`,
+    });
+    if (!ciCompleted) {
+      warnings.push(`CI run status is "${ciRunStatus ?? 'unknown'}" — pipeline may not have completed`);
+    }
+
+    // CI run should have passed
+    const ciPassed = ciRunStatus === 'success';
+    proof.push({
+      check: 'ci-pipeline:ci-run-passed',
+      passed: ciPassed,
+      evidence: ciPassed ? 'CI pipeline passed all applicable layers' : `CI run status: ${ciRunStatus}`,
+    });
+    if (!ciPassed && ciCompleted) {
+      const layersFailed = ciValidation.layersFailed as number | undefined ?? 0;
+      issues.push(`CI pipeline failed: ${layersFailed} layer(s) failed`);
+    }
+
+    // Security layer (Layer 7) should always be covered
+    const layersFailed = ciValidation.layersFailed as number | undefined ?? 0;
+    const layersApplicable = ciValidation.layersApplicable as number | undefined ?? 0;
+    proof.push({
+      check: 'ci-pipeline:layer-coverage',
+      passed: layersFailed === 0,
+      evidence: `${layersApplicable} applicable layers, ${layersFailed} failed`,
+    });
+    if (layersFailed > 0) {
+      warnings.push(`${layersFailed} CI pipeline layer(s) failed`);
+    }
+  }
+
   // ── Test ────────────────────────────────────────────────────────
 
   private auditTest(
@@ -404,6 +524,7 @@ export class ProofAuditor {
     proof: ProofAuditCheck[],
     issues: string[],
     warnings: string[],
+    context: RunContext,
   ): void {
     const output = result.artifacts?.validatedOutput as Record<string, unknown> | undefined;
     const hasOutput = output !== undefined && output !== null;
@@ -431,17 +552,24 @@ export class ProofAuditor {
         issues.push('Test gate recommendation is BLOCK');
       }
 
-      // AC coverage should meet threshold
+      // AC coverage — advisory only when CI Pipeline layer confirmed quality
       const acCoveragePercent = testValidation.acCoveragePercent as number | undefined;
+      const ciPipelinePassed = context.previousResults['ci-pipeline']?.success === true &&
+        (context.previousResults['ci-pipeline']?.artifacts?.ciPipelineValidation as Record<string, unknown>)?.ciRunStatus === 'success';
+
       if (typeof acCoveragePercent === 'number') {
-        const coverageOk = acCoveragePercent >= 80;
+        // With CI Pipeline confirmation, AC coverage < 50% is still a warning (not a failure)
+        // Without CI Pipeline, flag anything < 80% as an issue
+        const threshold = ciPipelinePassed ? 50 : 80;
+        const coverageOk = acCoveragePercent >= threshold;
         proof.push({
           check: 'test:ac-coverage',
           passed: coverageOk,
-          evidence: `AC coverage: ${acCoveragePercent}%`,
+          evidence: `AC coverage: ${acCoveragePercent}%${ciPipelinePassed ? ' (CI Pipeline confirmed quality)' : ''}`,
         });
         if (!coverageOk) {
-          warnings.push(`Test AC coverage is ${acCoveragePercent}% (< 80% threshold)`);
+          const msg = `Test AC coverage is ${acCoveragePercent}% (< ${threshold}% threshold${ciPipelinePassed ? '' : ' — CI Pipeline not confirmed'})`;
+          ciPipelinePassed ? warnings.push(msg) : issues.push(msg);
         }
       }
 

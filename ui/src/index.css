@@ -1,0 +1,82 @@
+@import "tailwindcss";
+
+@theme {
+  /* AWS-inspired dark palette */
+  --color-surface-base: #0a1929;
+  --color-surface-raised: #0f2137;
+  --color-surface-overlay: #132f4c;
+  --color-border-subtle: #1e3a5f;
+  --color-border-default: #265d97;
+  --color-text-primary: #e3e8ef;
+  --color-text-secondary: #94a3b8;
+  --color-text-muted: #64748b;
+  --color-accent: #539bf5;
+  --color-accent-hover: #6cb6ff;
+  --color-accent-muted: #1a3a5c;
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(83, 155, 245, 0.5);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(83, 155, 245, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(83, 155, 245, 0);
+  }
+}
+
+.animate-pulse-ring {
+  animation: pulse-ring 1.5s infinite;
+}
+
+@keyframes spin-slow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin-slow {
+  animation: spin-slow 2s linear infinite;
+}
+
+/* D3 swimlane visualization animations */
+@keyframes node-pulse {
+  0% {
+    filter: drop-shadow(0 0 2px rgba(83, 155, 245, 0.4));
+  }
+  50% {
+    filter: drop-shadow(0 0 8px rgba(83, 155, 245, 0.7));
+  }
+  100% {
+    filter: drop-shadow(0 0 2px rgba(83, 155, 245, 0.4));
+  }
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+
+.node-running {
+  animation: node-pulse 1.5s ease-in-out infinite;
+}
+
+.edge-active {
+  animation: dash-flow 1s linear infinite;
+}
+
+.viz-tooltip {
+  pointer-events: none;
+  background: #132f4c;
+  border: 1px solid #265d97;
+  border-radius: 8px;
+  padding: 8px 12px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  max-width: 240px;
+}

@@ -24,6 +24,7 @@ const DEFAULT_CONFIG: SDLCConfig = {
     design: { enabled: true, model: 'sonnet' },
     development: { enabled: true, model: 'opus', maxTurns: 200 },
     build: { enabled: true, model: 'sonnet' },
+    'ci-pipeline': { enabled: true, model: 'sonnet', maxTurns: 80 },
     test: { enabled: true, model: 'sonnet' },
     deploy: { enabled: false },
     release: { enabled: true, model: 'sonnet' },

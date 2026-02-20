@@ -9,11 +9,13 @@
   "scripts": {
     "dev": "tsx bin/sdlc.ts",
     "build": "tsup",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx/esm --test src/security/__tests__/*.test.ts"
   },
   "dependencies": {
     "@humanlayer/hld-sdk": "file:../humanlayer/hld/sdk/typescript",
     "commander": "^13.0.0",
+    "fast-xml-parser": "^5.3.6",
     "js-yaml": "^4.1.1",
     "zod": "^4.3.6"
   },

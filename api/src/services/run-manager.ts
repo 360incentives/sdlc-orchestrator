@@ -4,7 +4,7 @@ import { execSync } from 'node:child_process';
 import type { Logger } from 'winston';
 import { loadConfig } from '../../../src/config.js';
 import { Orchestrator } from '../../../src/orchestrator.js';
-import { loadRunState } from '../../../src/state.js';
+import { loadRunState, saveRunState } from '../../../src/state.js';
 import { LAYER_NAMES } from '../../../src/types.js';
 import type { RunOptions, RunState, LayerName } from '../../../src/types.js';
 
@@ -100,16 +100,36 @@ export class RunManager {
       throw new Error(`Run for ${ticketId} is already active`);
     }
 
-    const state = loadRunState(workingDir, ticketId);
+    const { state, physicalDir } = this.findRunState(ticketId, workingDir);
     if (!state) {
       throw new Error(`No run state found for ${ticketId} in ${workingDir}`);
     }
+    // Use the actual physical directory for the run
+    workingDir = physicalDir;
 
     // Determine the layer to resume from
     const resumeLayer = fromLayer ?? this.findResumeLayer(state);
     if (!resumeLayer) {
       throw new Error(`Cannot determine resume layer for ${ticketId}`);
     }
+
+    // Reset the resume layer and everything after it back to 'pending'
+    // so the orchestrator re-executes them (instead of skipping 'completed' ones).
+    let resetActive = false;
+    for (const name of LAYER_NAMES) {
+      if (name === resumeLayer) resetActive = true;
+      if (resetActive && state.layers[name].status !== 'skipped') {
+        const oldStatus = state.layers[name].status;
+        if (oldStatus !== 'pending') {
+          this.logger.info(`Resetting layer "${name}" from ${oldStatus} to pending`);
+        }
+        state.layers[name].status = 'pending';
+        state.layers[name].startedAt = undefined;
+        state.layers[name].completedAt = undefined;
+        state.layers[name].result = undefined;
+      }
+    }
+    saveRunState(state);
 
     return this.triggerRun({
       ticketId,
@@ -131,7 +151,8 @@ export class RunManager {
   }
 
   getRunState(workingDir: string, ticketId: string): RunState | null {
-    return loadRunState(workingDir, ticketId);
+    const { state } = this.findRunState(ticketId, workingDir);
+    return state;
   }
 
   listRuns(workingDir: string): RunState[] {
@@ -170,7 +191,13 @@ export class RunManager {
         for (const file of files) {
           const ticketId = file.replace('.json', '');
           const state = loadRunState(workingDir, ticketId);
-          if (state) allRuns.push(state);
+          if (state) {
+            // Override workingDir with the actual physical directory where the
+            // state file was found — the stored workingDir may differ (e.g. the
+            // run was created pointing at a different path).
+            state.workingDir = workingDir;
+            allRuns.push(state);
+          }
         }
       }
     } catch {
@@ -197,18 +224,43 @@ export class RunManager {
     return Array.from(this.activeRuns.keys());
   }
 
-  private findResumeLayer(state: RunState): LayerName | undefined {
-    // Find the first layer that is denied, failed, or pending after a completed layer
-    for (const name of LAYER_NAMES) {
-      const ls = state.layers[name];
-      if (ls.status === 'denied' || ls.status === 'failed') {
-        return name;
-      }
-    }
+  /**
+   * Find a run's state file. Tries the given workingDir first, then scans
+   * the forge workspaces base directory as a fallback (handles cases where
+   * the stored workingDir differs from the physical location).
+   */
+  private findRunState(ticketId: string, workingDir: string): { state: RunState | null; physicalDir: string } {
+    // Try the given path first
+    const state = loadRunState(workingDir, ticketId);
+    if (state) return { state, physicalDir: workingDir };
 
-    // Fallback: find first pending layer
+    // Fallback: scan forge workspaces
+    const baseDir = process.env.FORGE_WORK_DIR || '/tmp/forge-workspaces';
+    if (!existsSync(baseDir)) return { state: null, physicalDir: workingDir };
+
+    try {
+      const dirs = readdirSync(baseDir, { withFileTypes: true })
+        .filter(d => d.isDirectory());
+
+      for (const dir of dirs) {
+        const candidateDir = resolve(baseDir, dir.name);
+        const found = loadRunState(candidateDir, ticketId);
+        if (found) {
+          this.logger.info(`State for ${ticketId} found at ${candidateDir} (requested ${workingDir})`);
+          found.workingDir = candidateDir;
+          return { state: found, physicalDir: candidateDir };
+        }
+      }
+    } catch { /* scan failed */ }
+
+    return { state: null, physicalDir: workingDir };
+  }
+
+  private findResumeLayer(state: RunState): LayerName | undefined {
+    // Find the first layer that needs to be (re-)executed
     for (const name of LAYER_NAMES) {
-      if (state.layers[name].status === 'pending') {
+      const status = state.layers[name].status;
+      if (status === 'denied' || status === 'failed' || status === 'running' || status === 'pending') {
         return name;
       }
     }

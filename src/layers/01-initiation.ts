@@ -66,7 +66,7 @@ export const InitiationOutputSchema = z.object({
   stories_created: z.array(StoryCreatedSchema).default([]),
   assumptions: z.array(z.string()).default([]),
   open_questions: z.array(z.string()).default([]),
-  risks: z.array(RiskSchema).default([]),
+  risks: z.array(RiskSchema).min(1),
   repositories_identified: z.array(RepositoryIdentifiedSchema).default([]),
   tfc_workspaces_identified: z.array(TfcWorkspaceIdentifiedSchema).default([]),
   standards_validation: z.object({
@@ -239,6 +239,53 @@ export class InitiationLayer extends Layer {
         for (const issue of childIssueValidation.issues) {
           logger.warn(`Child issue validation: ${issue}`, this.name);
         }
+
+        // Continue the session to fix wrong-project stories
+        const projectKey = context.ticketId.split('-')[0];
+        const wrongProjectStories = childIssueValidation.issues.filter(i => i.includes('expected'));
+        if (wrongProjectStories.length > 0) {
+          logger.info(`Continuing session to fix ${wrongProjectStories.length} wrong-project story/stories...`, this.name);
+          const fixPrompt = [
+            `The following Jira stories were created in the WRONG project:`,
+            ``,
+            ...wrongProjectStories.map(i => `- ${i}`),
+            ``,
+            `All stories MUST be in project "${projectKey}" (same project as epic ${context.ticketId}).`,
+            ``,
+            `For each wrong-project story:`,
+            `1. Read its content (summary, description, acceptance criteria) using jira_get_issue`,
+            `2. Create a new Story in project "${projectKey}" with parent "${context.ticketId}" and the same content`,
+            `3. Do NOT create tickets in any other project`,
+            ``,
+            `Note: you cannot move issues between projects in Jira — you must recreate them in the correct project.`,
+          ].join('\n');
+
+          try {
+            const { sessionId: continuedId } = await client.continueSession(sessionId, fixPrompt);
+            const retrySession = await client.waitForSessionComplete(continuedId);
+
+            if (retrySession.status === 'completed') {
+              childIssueValidation = await jira.validateChildIssues(context.ticketId);
+              const remaining = childIssueValidation.issues.filter(i => i.includes('expected'));
+              logger.info(
+                remaining.length === 0
+                  ? 'Wrong-project stories fixed'
+                  : `${remaining.length} wrong-project issue(s) still remain after fix`,
+                this.name,
+              );
+
+              const prevCost = (result.artifacts?.costUsd as number) ?? 0;
+              const prevDuration = (result.artifacts?.durationMs as number) ?? 0;
+              result.artifacts = {
+                ...result.artifacts,
+                costUsd: prevCost + (retrySession.costUsd ?? 0),
+                durationMs: prevDuration + (retrySession.durationMs ?? 0),
+              };
+            }
+          } catch (err) {
+            logger.warn(`Wrong-project fix session failed: ${err instanceof Error ? err.message : err}`, this.name);
+          }
+        }
       }
     } catch (err) {
       logger.warn(`Failed to validate child issues: ${err instanceof Error ? err.message : err}`, this.name);
@@ -263,6 +310,7 @@ export class InitiationLayer extends Layer {
           components: validation.hasComponents,
           labels: validation.hasLabels,
           tShirtSize: validation.hasTShirtSize,
+          risks: validation.hasRisks,
         },
         childIssueProblems: childIssueValidation.issues,
       },
@@ -307,6 +355,10 @@ export class InitiationLayer extends Layer {
 
     if (!validation.hasTShirtSize) {
       lines.push('- T-Shirt size: use additional_fields with customfield_12300 set to {"value": "M (1-2 Sprint)"} (or appropriate size)');
+    }
+
+    if (!validation.hasRisks) {
+      lines.push('- Risks: the epic description must include a Risks section documenting identified risks. Each risk must have an ID (R-1, R-2, ...), description, likelihood (low/medium/high), impact (low/medium/high), ROAM classification (Resolved/Owned/Accepted/Mitigated), and mitigation strategy. Add a "## Risks" section to the epic description using jira_update_issue with the description field. Example:\n  R-1: <description> | Likelihood: Medium | Impact: High | ROAM: Mitigated | Mitigation: <strategy>');
     }
 
     if (validation.storyCount === 0) {

@@ -5,6 +5,7 @@ import { PlanningLayer } from './02-planning.js';
 import { DesignLayer } from './03-design.js';
 import { DevelopmentLayer } from './04-development.js';
 import { BuildLayer } from './05-build.js';
+import { CiPipelineLayer } from './ci-pipeline.js';
 import { TestLayer } from './06-test.js';
 import { DeployLayer } from './07-deploy.js';
 import { ReleaseLayer } from './08-release.js';
@@ -17,6 +18,7 @@ const LAYER_INSTANCES: Record<LayerName, Layer> = {
   design: new DesignLayer(),
   development: new DevelopmentLayer(),
   build: new BuildLayer(),
+  'ci-pipeline': new CiPipelineLayer(),
   test: new TestLayer(),
   deploy: new DeployLayer(),
   release: new ReleaseLayer(),

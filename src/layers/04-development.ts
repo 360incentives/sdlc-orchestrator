@@ -6,10 +6,13 @@ import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
 import { OrchestratorClient } from '../client.js';
 import { GitHubClient } from '../github-client.js';
 import { JiraClient } from '../jira-client.js';
+import { adfDoc, adfH2, adfH3, adfP, adfUl, adfText, adfBold, adfLink, adfBadge, adfRule, statusBadgeColor } from '../jira-adf.js';
+import type { AdfBlockNode } from '../jira-adf.js';
 import { logger } from '../logger.js';
 import type { Step, RunContext, LayerName, LayerResult } from '../types.js';
 import type { TfcWorkspaceSpec } from './03-design.js';
-import { execSync } from 'child_process';
+import type { PlanningOutput } from './02-planning.js';
+import { safeExec } from '../security/command-execution.js';
 
 const PullRequestSchema = z.object({
   url: z.string(),
@@ -173,11 +176,7 @@ export class DevelopmentLayer extends Layer {
 
     // Check if working directory is a git repo
     try {
-      execSync(`git -C "${workingDir}" rev-parse --git-dir`, {
-        encoding: 'utf-8',
-        timeout: 5000,
-        stdio: 'pipe',
-      });
+      safeExec(`git -C "${workingDir}" rev-parse --git-dir`, { workingDir, timeout: 5000 });
     } catch {
       result.issues.push(`Working directory "${workingDir}" is not a git repository`);
       return result;
@@ -185,12 +184,7 @@ export class DevelopmentLayer extends Layer {
 
     // Check for remote origin
     try {
-      const remoteUrl = execSync(`git -C "${workingDir}" remote get-url origin`, {
-        encoding: 'utf-8',
-        timeout: 5000,
-        stdio: 'pipe',
-      }).trim();
-
+      const remoteUrl = safeExec(`git -C "${workingDir}" remote get-url origin`, { workingDir, timeout: 5000 });
       result.hasRemote = true;
 
       // Extract repo name from remote URL
@@ -208,11 +202,7 @@ export class DevelopmentLayer extends Layer {
     const githubOrg = context.config.github?.org;
     if (result.repoName && githubOrg) {
       try {
-        execSync(`gh repo view "${result.repoName}" --json name 2>/dev/null`, {
-          encoding: 'utf-8',
-          timeout: 10000,
-          stdio: 'pipe',
-        });
+        safeExec(`gh repo view "${result.repoName}" --json name 2>/dev/null`, { workingDir, timeout: 10000 });
         result.repoExists = true;
       } catch {
         result.issues.push(`GitHub repo "${result.repoName}" not found — it may need to be created`);
@@ -224,10 +214,10 @@ export class DevelopmentLayer extends Layer {
 
     // Check default branch
     try {
-      const defaultBranch = execSync(
+      const defaultBranch = safeExec(
         `git -C "${workingDir}" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@'`,
-        { encoding: 'utf-8', timeout: 5000, stdio: 'pipe' }
-      ).trim();
+        { workingDir, timeout: 5000 }
+      );
       if (defaultBranch) {
         result.defaultBranch = defaultBranch;
       }
@@ -318,6 +308,30 @@ export class DevelopmentLayer extends Layer {
       lines.push('### Terraform Cloud');
       lines.push(`- TFC resources repo: ${tfc.resourcesRepoDir}`);
       lines.push(`- TFC organizations: ${Object.keys(tfc.organizations).join(', ')}`);
+    }
+
+    // Planning phase artifacts — inject recommended branch name, ADR URL, and workspace plan
+    const planningOutput = context.previousResults?.planning?.artifacts?.validatedOutput as PlanningOutput | undefined;
+    if (planningOutput) {
+      lines.push('', '## Planning Phase Artifacts');
+      if (planningOutput.branch_name) {
+        lines.push(`- **Recommended branch name**: \`${planningOutput.branch_name}\` — use this exact name when creating your feature branch`);
+      }
+      if (planningOutput.adr_url) {
+        lines.push(`- **ADR (Architecture Decision Record)**: ${planningOutput.adr_url} — read this before implementing; reference it in your PR description`);
+      }
+      if (planningOutput.tfc_workspaces_needed?.length > 0) {
+        const newWs = planningOutput.tfc_workspaces_needed.filter(ws => !ws.already_exists);
+        if (newWs.length > 0) {
+          lines.push(`- **TFC workspaces to provision** (${newWs.length}): ${newWs.map(ws => `${ws.organization}/${ws.name} (dir: ${ws.working_directory})`).join(', ')}`);
+        }
+      }
+      if (planningOutput.estimated_prs > 1) {
+        lines.push(`- **Estimated PRs**: ${planningOutput.estimated_prs} — this work may span multiple pull requests`);
+      }
+      if (planningOutput.provisioning_gaps?.length > 0) {
+        lines.push(`- **Provisioning gaps to resolve**: ${planningOutput.provisioning_gaps.join('; ')}`);
+      }
     }
 
     // Pipeline standards (CI/CD quality gates)
@@ -422,9 +436,7 @@ export class DevelopmentLayer extends Layer {
     // Determine repo name from working directory
     let repoName: string | undefined;
     try {
-      const remoteUrl = execSync(`git -C "${context.workingDir}" remote get-url origin`, {
-        encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
-      }).trim();
+      const remoteUrl = safeExec(`git -C "${context.workingDir}" remote get-url origin`, { workingDir: context.workingDir, timeout: 5000 });
       const match = remoteUrl.match(/[:/]([^/]+\/[^/]+?)(?:\.git)?$/);
       repoName = match?.[1];
     } catch { /* not critical */ }
@@ -631,9 +643,9 @@ export class DevelopmentLayer extends Layer {
 
     // Ensure tfc-resources is on a clean main branch before anything else
     try {
-      execSync(
+      safeExec(
         `git -C "${tfcRepoDir}" fetch origin main && git -C "${tfcRepoDir}" checkout main && git -C "${tfcRepoDir}" pull origin main`,
-        { encoding: 'utf-8', timeout: 30000, stdio: 'pipe' },
+        { workingDir: tfcRepoDir, timeout: 30000 }
       );
     } catch (err) {
       result.issues.push(`Failed to update tfc-resources main branch: ${err instanceof Error ? err.message : err}`);
@@ -643,18 +655,12 @@ export class DevelopmentLayer extends Layer {
     // Create feature branch from main (or reset existing branch to main)
     const branchName = `feature/${context.ticketId}-tfc-workspaces`;
     try {
-      execSync(`git -C "${tfcRepoDir}" checkout -b "${branchName}"`, {
-        encoding: 'utf-8', timeout: 10000, stdio: 'pipe',
-      });
+      safeExec(`git -C "${tfcRepoDir}" checkout -b "${branchName}"`, { workingDir: tfcRepoDir, timeout: 10000 });
     } catch {
       // Branch already exists — check it out and reset to main to avoid stale content
       try {
-        execSync(`git -C "${tfcRepoDir}" checkout "${branchName}"`, {
-          encoding: 'utf-8', timeout: 10000, stdio: 'pipe',
-        });
-        execSync(`git -C "${tfcRepoDir}" reset --hard main`, {
-          encoding: 'utf-8', timeout: 10000, stdio: 'pipe',
-        });
+        safeExec(`git -C "${tfcRepoDir}" checkout "${branchName}"`, { workingDir: tfcRepoDir, timeout: 10000 });
+        safeExec(`git -C "${tfcRepoDir}" reset --hard main`, { workingDir: tfcRepoDir, timeout: 10000 });
         logger.info(`Branch ${branchName} already existed — reset to main`, this.name);
       } catch (err) {
         result.issues.push(`Failed to create/checkout branch ${branchName}: ${err instanceof Error ? err.message : err}`);
@@ -756,13 +762,9 @@ export class DevelopmentLayer extends Layer {
 
     // Stage and check if there's anything to commit
     try {
-      execSync(`git -C "${tfcRepoDir}" add -A`, {
-        encoding: 'utf-8', timeout: 10000, stdio: 'pipe',
-      });
+      safeExec(`git -C "${tfcRepoDir}" add -A`, { workingDir: tfcRepoDir, timeout: 10000 });
 
-      const status = execSync(`git -C "${tfcRepoDir}" status --porcelain`, {
-        encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
-      }).trim();
+      const status = safeExec(`git -C "${tfcRepoDir}" status --porcelain`, { workingDir: tfcRepoDir, timeout: 5000 }).trim();
 
       if (!status) {
         logger.info('No changes to commit in tfc-resources — files may already be up to date', this.name);
@@ -775,9 +777,9 @@ export class DevelopmentLayer extends Layer {
         return result;
       }
 
-      execSync(
+      safeExec(
         `git -C "${tfcRepoDir}" commit -m "feat(${context.ticketId}): add TFC workspace definitions"`,
-        { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' },
+        { workingDir: tfcRepoDir, timeout: 15000 }
       );
     } catch (err) {
       result.issues.push(`Failed to commit tfc-resources changes: ${err instanceof Error ? err.message : err}`);
@@ -786,9 +788,9 @@ export class DevelopmentLayer extends Layer {
 
     // Push (force-with-lease since branch may have been reset to main)
     try {
-      execSync(
+      safeExec(
         `git -C "${tfcRepoDir}" push --force-with-lease -u origin "${branchName}"`,
-        { encoding: 'utf-8', timeout: 30000, stdio: 'pipe' },
+        { workingDir: tfcRepoDir, timeout: 30000 }
       );
     } catch (err) {
       result.issues.push(`Failed to push tfc-resources branch: ${err instanceof Error ? err.message : err}`);
@@ -798,12 +800,12 @@ export class DevelopmentLayer extends Layer {
     // Create PR
     try {
       const wsListMd = result.workspacesDefined.map(ws => `- ${ws}`).join('\n');
-      const prJson = execSync(
+      const prJson = safeExec(
         `gh pr create --repo "360incentives/tfc-resources" ` +
         `--title "${context.ticketId}: TFC workspace definitions" ` +
         `--body "$(cat <<'PRBODY'\nCreates TFC workspaces for ${context.ticketId} across environments.\n\nWorkspaces created:\n${wsListMd}\n\nRelated epic: ${context.ticketId}\nGenerated by SDLC Orchestrator development phase.\nPRBODY\n)" ` +
         `--json number,url`,
-        { encoding: 'utf-8', timeout: 30000, stdio: 'pipe', cwd: tfcRepoDir },
+        { workingDir: tfcRepoDir, timeout: 30000 }
       ).trim();
 
       const pr = JSON.parse(prJson);
@@ -848,11 +850,85 @@ export class DevelopmentLayer extends Layer {
   }
 
   /**
-   * Post-session validation with proof:
-   * Verifies the agent's work against concrete evidence (files on disk, git, GitHub, Jira).
-   * Critical issues trigger a fix session. All evidence is stored as proof artifacts.
+   * Ensure the working directory has a usable git state before the agent starts.
+   * Fetches origin, detects orphan branches, and resets to origin/main if needed.
+   * This prevents the agent from accidentally creating orphan branches.
    */
+  private prepareGitState(workingDir: string, _ticketId: string): void {
+    const git = (cmd: string) =>
+      safeExec(`git -C "${workingDir}" ${cmd}`, { workingDir, timeout: 30000 });
+
+    // 1. Fetch latest remote state
+    try {
+      git('fetch origin');
+      logger.info('Fetched origin', this.name);
+    } catch (err) {
+      logger.warn(`git fetch origin failed: ${err instanceof Error ? err.message : err}`, this.name);
+      return; // Can't proceed without remote state
+    }
+
+    // 2. Check current branch
+    let currentBranch = '';
+    try {
+      currentBranch = git('branch --show-current');
+    } catch { /* detached HEAD */ }
+
+    // 3. Check if current HEAD shares history with origin/main
+    let isOrphan = false;
+    try {
+      git('merge-base --is-ancestor origin/main HEAD');
+      // HEAD descends from origin/main — good state
+    } catch {
+      try {
+        git('merge-base origin/main HEAD');
+        // They share a common ancestor — acceptable
+      } catch {
+        // No shared history — orphan branch
+        isOrphan = true;
+      }
+    }
+
+    if (isOrphan && currentBranch) {
+      logger.warn(
+        `Branch "${currentBranch}" is an orphan (no shared history with origin/main) — cleaning up`,
+        this.name,
+      );
+
+      // Delete the orphan branch from remote if it exists
+      try {
+        git(`push origin --delete "${currentBranch}"`);
+        logger.info(`Deleted orphan remote branch: ${currentBranch}`, this.name);
+      } catch { /* may not exist on remote */ }
+
+      // Detach HEAD to origin/main, then delete the local orphan branch
+      try {
+        git('checkout --detach origin/main');
+        git(`branch -D "${currentBranch}"`);
+        logger.info(`Deleted orphan local branch: ${currentBranch}`, this.name);
+      } catch (err) {
+        logger.warn(`Could not delete orphan branch: ${err instanceof Error ? err.message : err}`, this.name);
+      }
+    } else if (!currentBranch) {
+      // Detached HEAD — move to origin/main
+      try {
+        git('checkout --detach origin/main');
+        logger.info('Reset detached HEAD to origin/main', this.name);
+      } catch { /* not critical */ }
+    }
+
+    // 4. Ensure origin/main ref is available for the agent to branch from
+    try {
+      git('rev-parse origin/main');
+      logger.info('origin/main is available for branching', this.name);
+    } catch {
+      logger.warn('origin/main ref not found — agent may have trouble branching', this.name);
+    }
+  }
+
   async execute(client: OrchestratorClient, context: RunContext): Promise<LayerResult> {
+    // --- Pre-agent: Ensure git state is clean ---
+    this.prepareGitState(context.workingDir, context.ticketId);
+
     // --- Pre-agent: Provision TFC workspaces ---
     const tfcProvisioningResult = await this.runTfcProvisioning(context);
     this._tfcProvisioningResult = tfcProvisioningResult;
@@ -1111,10 +1187,10 @@ export class DevelopmentLayer extends Layer {
     const branchName = output?.branch;
     if (branchName) {
       try {
-        const remoteBranches = execSync(
+        const remoteBranches = safeExec(
           `git -C "${workingDir}" ls-remote --heads origin "${branchName}"`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' }
-        ).trim();
+          { workingDir, timeout: 10000 }
+        );
 
         const pushed = remoteBranches.length > 0;
         proof.push({
@@ -1135,10 +1211,10 @@ export class DevelopmentLayer extends Layer {
       // Check branch has commits ahead of default branch
       try {
         const defaultBranch = this._preFlightResult?.defaultBranch ?? 'main';
-        const aheadBehind = execSync(
+        const aheadBehind = safeExec(
           `git -C "${workingDir}" rev-list --left-right --count origin/${defaultBranch}...${branchName} 2>/dev/null`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' }
-        ).trim();
+          { workingDir, timeout: 10000 }
+        );
         const [behind, ahead] = aheadBehind.split('\t').map(Number);
         proof.push({
           check: 'branch-has-commits',
@@ -1153,10 +1229,10 @@ export class DevelopmentLayer extends Layer {
       // Count actual files changed on branch vs main
       try {
         const defaultBranch = this._preFlightResult?.defaultBranch ?? 'main';
-        const diffStat = execSync(
+        const diffStat = safeExec(
           `git -C "${workingDir}" diff --stat origin/${defaultBranch}...${branchName} 2>/dev/null`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' }
-        ).trim();
+          { workingDir, timeout: 10000 }
+        );
         const lastLine = diffStat.split('\n').pop() ?? '';
         const filesMatch = lastLine.match(/(\d+) files? changed/);
         const actualFilesChanged = filesMatch ? parseInt(filesMatch[1], 10) : 0;
@@ -1180,12 +1256,13 @@ export class DevelopmentLayer extends Layer {
     // ── 5. PR verification via gh CLI ────────────────────────────
     const pr = output?.pull_request;
     const preFlight = this._preFlightResult as PreFlightResult | undefined;
-    if (pr?.url && preFlight?.repoName) {
+    const hasPr = pr?.url && pr?.number && pr.number > 0;
+    if (hasPr && preFlight?.repoName) {
       try {
-        const prJson = execSync(
+        const prJson = safeExec(
           `gh pr view ${pr.number} --repo "${preFlight.repoName}" --json state,title,body,headRefName,baseRefName 2>/dev/null`,
-          { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' }
-        ).trim();
+          { workingDir, timeout: 15000 }
+        );
         const prData = JSON.parse(prJson);
 
         proof.push({
@@ -1212,12 +1289,15 @@ export class DevelopmentLayer extends Layer {
           warnings.push(`PR body does not reference ticket ${context.ticketId}`);
         }
       } catch {
-        critical.push(`PR #${pr?.number} could not be verified via gh CLI — create it with: gh pr create`);
+        critical.push(`PR #${pr.number} could not be verified via gh CLI — create it with: gh pr create`);
         proof.push({ check: 'pr-exists', passed: false, evidence: 'gh pr view failed' });
       }
-    } else if (!pr?.url) {
-      critical.push('No pull request URL in output — create a PR with gh pr create');
-      proof.push({ check: 'pr-exists', passed: false, evidence: 'No PR URL in agent output' });
+    } else {
+      const reason = pr?.url
+        ? `Agent reported PR URL "${pr.url}" but number is ${pr?.number ?? 'missing'} — no valid PR was created`
+        : 'No pull request created — agent must create a PR with gh pr create';
+      critical.push(reason);
+      proof.push({ check: 'pr-exists', passed: false, evidence: reason });
     }
 
     // ── 6. Test files exist on disk ──────────────────────────────
@@ -1326,10 +1406,10 @@ export class DevelopmentLayer extends Layer {
           const repoName = preFlight?.repoName;
           if (repoName) {
             try {
-              const grepResult = execSync(
+              const grepResult = safeExec(
                 `grep -rl "${repoName}" "${tfcRepoDir}" --include="*.tf" 2>/dev/null || true`,
-                { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' }
-              ).trim();
+                { workingDir: tfcRepoDir, timeout: 10000 }
+              );
 
               const wsFiles = grepResult ? grepResult.split('\n').filter(Boolean) : [];
               proof.push({
@@ -1346,10 +1426,10 @@ export class DevelopmentLayer extends Layer {
 
               // Check for workspace branch and PR in tfc-resources
               try {
-                const tfcBranches = execSync(
+                const tfcBranches = safeExec(
                   `git -C "${tfcRepoDir}" branch --list --all "*${context.ticketId}*" 2>/dev/null || true`,
-                  { encoding: 'utf-8', timeout: 5000, stdio: 'pipe' }
-                ).trim();
+                  { workingDir: tfcRepoDir, timeout: 5000 }
+                );
 
                 if (tfcBranches) {
                   proof.push({
@@ -1379,10 +1459,10 @@ export class DevelopmentLayer extends Layer {
               if (wsFiles.length > 0 || tfcPr) {
                 if (tfcPr?.url && tfcPr?.number) {
                   try {
-                    const tfcPrJson = execSync(
+                    const tfcPrJson = safeExec(
                       `gh pr view ${tfcPr.number} --repo "${tfcPr.repo || '360incentives/tfc-resources'}" --json state,title 2>/dev/null`,
-                      { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' }
-                    ).trim();
+                      { workingDir: tfcRepoDir, timeout: 15000 }
+                    );
                     const tfcPrData = JSON.parse(tfcPrJson);
                     proof.push({
                       check: 'tfc-resources-pr-exists',
@@ -1398,10 +1478,10 @@ export class DevelopmentLayer extends Layer {
                   // These are likely pre-existing workspace files, not created by this ticket.
                   // Only warn — don't block the pipeline for pre-existing infrastructure.
                   try {
-                    const openPrs = execSync(
+                    const openPrs = safeExec(
                       `gh pr list --repo "360incentives/tfc-resources" --state open --search "${context.ticketId}" --json number,title --limit 1 2>/dev/null || true`,
-                      { encoding: 'utf-8', timeout: 15000, stdio: 'pipe' }
-                    ).trim();
+                      { workingDir: tfcRepoDir, timeout: 15000 }
+                    );
                     const prs = openPrs ? JSON.parse(openPrs) : [];
                     if (prs.length > 0) {
                       proof.push({
@@ -1549,37 +1629,41 @@ export class DevelopmentLayer extends Layer {
 
     for (const story of output.stories_implemented) {
       try {
-        const lines = [
-          `[SDLC Orchestrator] Development phase completed`,
-          ``,
-          `Status: ${story.status}`,
-          `Branch: ${branch}`,
-          `Pull Request: ${prUrl}`,
+        const storyColor = statusBadgeColor(story.status);
+        const blocks: AdfBlockNode[] = [
+          adfH2(adfText('[SDLC Orchestrator] Development Phase  '), adfBadge(story.status.toUpperCase(), storyColor)),
+          adfP(adfBold('Branch: '), adfText(branch)),
+          adfP(
+            adfBold('Pull Request: '),
+            prUrl.startsWith('http') ? adfLink(prUrl, prUrl) : adfText(prUrl),
+          ),
         ];
 
         if (story.notes) {
-          lines.push(`Notes: ${story.notes}`);
+          blocks.push(adfP(adfBold('Notes: '), adfText(story.notes)));
         }
 
-        // List files related to this story
+        // Tests covering this story
         const relatedTests = output.tests_added?.filter(t => t.stories_covered.includes(story.key)) ?? [];
         if (relatedTests.length > 0) {
-          lines.push('');
-          lines.push('Tests covering this story:');
-          for (const t of relatedTests) {
-            lines.push(`- ${t.path}: ${t.description}`);
-          }
+          blocks.push(
+            adfRule(),
+            adfH3(adfText('Tests')),
+            adfUl(relatedTests.map(t => [adfBold(`${t.path}  `), adfText(t.description)])),
+          );
         }
 
         if (output.deviations_from_design?.length > 0) {
-          lines.push('');
-          lines.push('Deviations from design:');
-          for (const d of output.deviations_from_design) {
-            lines.push(`- ${d.add_section}: ${d.deviation} (reason: ${d.reason})`);
-          }
+          blocks.push(
+            adfRule(),
+            adfH3(adfText('Design Deviations')),
+            adfUl(output.deviations_from_design.map(d => [
+              adfBold(`${d.add_section}: `), adfText(`${d.deviation}  — reason: ${d.reason}`),
+            ])),
+          );
         }
 
-        await jira.addComment(story.key, lines.join('\n'));
+        await jira.addCommentAdf(story.key, adfDoc(...blocks));
         logger.info(`Jira comment posted: ${story.key}`, this.name);
 
         // Note: Story status transitions (Open → Ready to Start → In Progress → Ready for Code Review)

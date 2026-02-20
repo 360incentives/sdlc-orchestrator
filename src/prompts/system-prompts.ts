@@ -14,6 +14,7 @@ export const SYSTEM_PROMPTS = {
   design: loadPrompt('design'),
   development: loadPrompt('development'),
   build: loadPrompt('build'),
+  ciPipeline: loadPrompt('ci-pipeline'),
   test: loadPrompt('test'),
   deploy: loadPrompt('deploy'),
   tfcFix: loadPrompt('tfc-fix'),

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { execSync } from 'child_process';
+import { z } from 'zod';
+import { gitCommand, ghCommand, safeExec } from '../security/command-execution.js';
 import { Layer } from './base.js';
 import { SYSTEM_PROMPTS } from '../prompts/system-prompts.js';
 import { ConfluenceClient } from '../confluence-client.js';
@@ -8,6 +9,64 @@ import { OrchestratorClient } from '../client.js';
 import { TfcClient } from '../tfc-client.js';
 import { logger } from '../logger.js';
 import type { Step, RunContext, LayerName, LayerResult } from '../types.js';
+
+// --- Structured output schema ---
+
+const SolutionOptionSchema = z.object({
+  name: z.string(),
+  description: z.string().min(5),
+  pros: z.array(z.string()).default([]),
+  cons: z.array(z.string()).default([]),
+  complexity: z.enum(['low', 'medium', 'high']),
+  risk: z.enum(['low', 'medium', 'high']),
+});
+
+const FileImpactSchema = z.object({
+  path: z.string(),
+  change_type: z.enum(['create', 'modify', 'delete', 'review']),
+  reason: z.string(),
+});
+
+const TfcWorkspaceNeededSchema = z.object({
+  name: z.string(),
+  organization: z.string(),
+  working_directory: z.string(),
+  already_exists: z.boolean().default(false),
+  purpose: z.string().optional(),
+});
+
+const RepositoryPlanSchema = z.object({
+  name: z.string(),
+  role: z.string(),
+  changes_needed: z.string().optional(),
+});
+
+const AdrRiskSchema = z.object({
+  id: z.string(),
+  description: z.string().min(5),
+  likelihood: z.enum(['low', 'medium', 'high']),
+  impact: z.enum(['low', 'medium', 'high']),
+  mitigation: z.string().min(5),
+});
+
+export const PlanningOutputSchema = z.object({
+  recommended_approach: z.string().min(10),
+  solution_options: z.array(SolutionOptionSchema).min(1),
+  selected_option_rationale: z.string().min(10),
+  file_impact: z.array(FileImpactSchema).default([]),
+  adr_url: z.string().nullable().optional(),
+  adr_page_id: z.string().nullable().optional(),
+  adr_published: z.boolean().default(false),
+  branch_name: z.string().min(3),
+  estimated_prs: z.number().int().min(1).default(1),
+  tfc_workspaces_needed: z.array(TfcWorkspaceNeededSchema).default([]),
+  repositories: z.array(RepositoryPlanSchema).default([]),
+  provisioning_gaps: z.array(z.string()).default([]),
+  risks: z.array(AdrRiskSchema).min(1),
+  adr_has_risks: z.boolean().default(false),
+});
+
+export type PlanningOutput = z.infer<typeof PlanningOutputSchema>;
 
 // --- Infrastructure Discovery types ---
 
@@ -78,6 +137,14 @@ export class PlanningLayer extends Layer {
     { name: 'branching-strategy', description: 'Recommend git branching approach' },
   ];
 
+  get requiresStructuredOutput(): boolean {
+    return true;
+  }
+
+  validateOutput(output: unknown): PlanningOutput {
+    return PlanningOutputSchema.parse(output);
+  }
+
   getSystemPrompt(_context: RunContext): string {
     return SYSTEM_PROMPTS.planning;
   }
@@ -110,9 +177,7 @@ export class PlanningLayer extends Layer {
     const github: GitHubRepoInfo = { exists: false, hasActions: false, hasBranchProtection: false };
 
     try {
-      const remoteUrl = execSync(`git -C "${workingDir}" remote get-url origin`, {
-        encoding: 'utf-8', timeout: 5000, stdio: 'pipe',
-      }).trim();
+      const remoteUrl = gitCommand(['remote', 'get-url', 'origin'], workingDir, { timeout: 5000 });
 
       const match = remoteUrl.match(/[:/]([^/]+\/[^/]+?)(?:\.git)?$/);
       if (match) {
@@ -151,10 +216,11 @@ export class PlanningLayer extends Layer {
       // Check for existing branch for this ticket
       if (tfcResources.exists) {
         try {
-          const branches = execSync(
-            `git -C "${tfcConfig.resourcesRepoDir}" branch --list --all "*${context.ticketId}*" 2>/dev/null || true`,
-            { encoding: 'utf-8', timeout: 5000, stdio: 'pipe' },
-          ).trim();
+          const branches = gitCommand(
+            ['branch', '--list', '--all', `*${context.ticketId}*`],
+            tfcConfig.resourcesRepoDir,
+            { timeout: 5000 },
+          );
           if (branches) {
             tfcResources.existingBranch = branches.split('\n')[0]?.trim();
           }
@@ -179,10 +245,11 @@ export class PlanningLayer extends Layer {
 
       // Check if repo exists on GitHub
       try {
-        const repoJson = execSync(
-          `gh repo view "${repo.name}" --json name,visibility,defaultBranchRef 2>/dev/null`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-        ).trim();
+        const repoJson = ghCommand(
+          ['repo', 'view', repo.name, '--json', 'name,visibility,defaultBranchRef'],
+          undefined,
+          { timeout: 10000 },
+        );
         const repoData = JSON.parse(repoJson);
         repoGithub.exists = true;
         repoGithub.visibility = repoData.visibility ?? 'unknown';
@@ -201,10 +268,10 @@ export class PlanningLayer extends Layer {
       const repoTfcResourceFiles: string[] = [];
       if (tfcConfig?.resourcesRepoDir && tfcResources.exists) {
         try {
-          const grepResult = execSync(
-            `grep -rl "${repo.name}" "${tfcConfig.resourcesRepoDir}" --include="*.tf" 2>/dev/null || true`,
-            { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-          ).trim();
+          const grepResult = safeExec(
+            `grep -rl "${repo.name}" "${tfcConfig.resourcesRepoDir}" --include="*.tf"`,
+            { timeout: 10000, stdio: 'pipe' },
+          );
           if (grepResult) {
             repoTfcResourceFiles.push(
               ...grepResult.split('\n').filter(Boolean).map(f => path.relative(tfcConfig.resourcesRepoDir, f)),
@@ -230,10 +297,11 @@ export class PlanningLayer extends Layer {
    */
   private async discoverGitHubDetails(github: GitHubRepoInfo, workingDir: string, issues: string[]): Promise<void> {
     try {
-      const repoJson = execSync(
-        `gh repo view "${github.name}" --json name,visibility,defaultBranchRef 2>/dev/null`,
-        { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-      ).trim();
+      const repoJson = ghCommand(
+        ['repo', 'view', github.name ?? '', '--json', 'name,visibility,defaultBranchRef'],
+        undefined,
+        { timeout: 10000 },
+      );
       const repo = JSON.parse(repoJson);
       github.exists = true;
       github.visibility = repo.visibility ?? 'unknown';
@@ -252,10 +320,11 @@ export class PlanningLayer extends Layer {
       } catch { /* not critical */ }
 
       try {
-        const protectionJson = execSync(
-          `gh api repos/${github.name}/branches/${github.defaultBranch ?? 'main'}/protection --jq '.required_status_checks.contexts // []' 2>/dev/null || echo '[]'`,
-          { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-        ).trim();
+        const protectionJson = ghCommand(
+          ['api', `repos/${github.name}/branches/${github.defaultBranch ?? 'main'}/protection`, '--jq', '.required_status_checks.contexts // []'],
+          undefined,
+          { timeout: 10000 },
+        );
         const checks = JSON.parse(protectionJson);
         github.hasBranchProtection = Array.isArray(checks) && checks.length > 0;
       } catch { /* not critical */ }
@@ -291,10 +360,10 @@ export class PlanningLayer extends Layer {
    */
   private discoverTfcResourceFiles(resourcesRepoDir: string, repoName: string, tfcResources: TfcResourcesInfo): void {
     try {
-      const grepResult = execSync(
-        `grep -rl "${repoName}" "${resourcesRepoDir}" --include="*.tf" 2>/dev/null || true`,
-        { encoding: 'utf-8', timeout: 10000, stdio: 'pipe' },
-      ).trim();
+      const grepResult = safeExec(
+        `grep -rl "${repoName}" "${resourcesRepoDir}" --include="*.tf"`,
+        { timeout: 10000, stdio: 'pipe' },
+      );
       tfcResources.workspaceFiles = grepResult ? grepResult.split('\n').filter(Boolean).map(f => path.relative(resourcesRepoDir, f)) : [];
     } catch { /* not critical */ }
   }
@@ -466,17 +535,41 @@ export class PlanningLayer extends Layer {
         logger.warn(`  - ${issue}`, this.name);
       }
 
-      logger.info('Continuing session to publish ADR to Confluence...', this.name);
+      const isWrongSpace = validation.wrongSpace === true;
+      logger.info(
+        isWrongSpace
+          ? `ADR was published to the wrong space (${validation.spaceKey}) — continuing session to re-publish to ID space...`
+          : 'Continuing session to publish ADR to Confluence...',
+        this.name,
+      );
 
       try {
-        const fixPrompt = [
-          `The ADR was NOT published to Confluence. You MUST publish it now.`,
-          ``,
-          `Use confluence_search to find the ADR (Decisions/ADRs) parent page in the EA space.`,
-          `Then use confluence_create_page to create the ADR as a child page.`,
-          `Title: ADR-${context.ticketId}: <your decision title>`,
-          `Include the full ADR content you produced.`,
-        ].join('\n');
+        const fixPrompt = isWrongSpace
+          ? [
+              `The ADR was published to the WRONG Confluence space (${validation.spaceKey ?? 'EA'}).`,
+              `The page "${validation.pageTitle}" exists at: ${validation.pageUrl}`,
+              ``,
+              `You MUST create a new ADR page in the ID space instead. Steps:`,
+              `1. Search for the ADR parent page in the ID space: CQL = space = "ID" AND title ~ "Architecture Decision Records" AND type = page`,
+              `2. If no parent page found in ID, search: space = "ID" AND title ~ "ADR" AND type = page`,
+              `3. Use confluence_create_page with the ID space's spaceId and a parentId from within the ID space`,
+              `4. Copy the full content from the existing ADR (page ID: ${validation.pageId}) into the new page`,
+              `5. Title: ADR-${context.ticketId}: <your decision title>`,
+              `6. Verify the new page URL contains /spaces/ID/`,
+              ``,
+              `The old EA page can be left as-is — do NOT delete it.`,
+            ].join('\n')
+          : [
+              `The ADR was NOT published to Confluence. You MUST publish it now.`,
+              ``,
+              `Steps:`,
+              `1. Search for the ADR parent page in the ID space: CQL = space = "ID" AND title ~ "Architecture Decision Records" AND type = page`,
+              `2. If not found, try: space = "ID" AND title ~ "ADR" AND type = page`,
+              `3. Use confluence_create_page with the ID space's spaceId and a parentId from within the ID space ONLY`,
+              `4. Title: ADR-${context.ticketId}: <your decision title>`,
+              `5. Include the full ADR content, including a Risks & Mitigations section`,
+              `6. NEVER use a page from the EA space as the parentId`,
+            ].join('\n');
 
         const { sessionId: continuedId } = await client.continueSession(sessionId, fixPrompt);
         const retrySession = await client.waitForSessionComplete(continuedId);
@@ -502,11 +595,57 @@ export class PlanningLayer extends Layer {
       }
     }
 
+    // --- Validate ADR contains a Risks section ---
+    let adrHasRisks = false;
+    if (validation.found && validation.pageId) {
+      adrHasRisks = await confluence.checkPageHasRisksSection(validation.pageId);
+      logger.info(`ADR risks section: ${adrHasRisks ? 'FOUND' : 'MISSING'}`, this.name);
+
+      if (!adrHasRisks) {
+        logger.warn('ADR is missing a Risks section — continuing session to add it', this.name);
+        try {
+          const riskFixPrompt = [
+            `The ADR you published to Confluence is MISSING a Risks & Mitigations section.`,
+            ``,
+            `You MUST update the ADR at ${validation.pageUrl} to include a "Risks & Mitigations" section (h2 heading).`,
+            `For each risk, document:`,
+            `  - Risk ID (R-1, R-2, ...)`,
+            `  - Description of what could go wrong`,
+            `  - Likelihood (Low / Medium / High)`,
+            `  - Impact (Low / Medium / High)`,
+            `  - ROAM classification (Resolved / Owned / Accepted / Mitigated)`,
+            `  - Mitigation strategy`,
+            ``,
+            `Use confluence_update_page or confluence_append_content to add this section to page ID: ${validation.pageId}`,
+          ].join('\n');
+
+          const { sessionId: continuedId } = await client.continueSession(sessionId, riskFixPrompt);
+          const retrySession = await client.waitForSessionComplete(continuedId);
+
+          if (retrySession.status === 'completed') {
+            adrHasRisks = await confluence.checkPageHasRisksSection(validation.pageId);
+            logger.info(`ADR risks section after fix: ${adrHasRisks ? 'FOUND' : 'STILL MISSING'}`, this.name);
+
+            const prevCost = (result.artifacts?.costUsd as number) ?? 0;
+            const prevDuration = (result.artifacts?.durationMs as number) ?? 0;
+            result.artifacts = {
+              ...result.artifacts,
+              costUsd: prevCost + (retrySession.costUsd ?? 0),
+              durationMs: prevDuration + (retrySession.durationMs ?? 0),
+            };
+          }
+        } catch (err) {
+          logger.warn(`Risk fix session failed: ${err instanceof Error ? err.message : err}`, this.name);
+        }
+      }
+    }
+
     result.artifacts = {
       ...result.artifacts,
       infraDiscovery: discovery,
       confluenceValidation: {
         adrPublished: validation.found,
+        adrHasRisks,
         pageId: validation.pageId,
         pageUrl: validation.pageUrl,
         pageTitle: validation.pageTitle,

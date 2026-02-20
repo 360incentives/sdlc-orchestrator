@@ -4,10 +4,11 @@ import readline from 'node:readline';
 import { LAYER_NAMES } from '../src/types.js';
 import type { LayerName } from '../src/types.js';
 import { runPipeline } from '../src/orchestrator.js';
-import { loadRunState } from '../src/state.js';
+import { loadRunState, resetLayer } from '../src/state.js';
 import { loadConfig } from '../src/config.js';
 import { JiraClient } from '../src/jira-client.js';
 import { getAllLayers } from '../src/layers/index.js';
+import { validateTicketId } from '../src/security/validators.js';
 
 const program = new Command();
 
@@ -28,6 +29,13 @@ program
   .option('--ticket-title <title>', 'Ticket title/summary')
   .option('--ticket-body <body>', 'Ticket description/body')
   .action(async (opts) => {
+    // Validate ticket ID before processing
+    if (!validateTicketId(opts.ticket)) {
+      console.error(`Invalid ticket ID format: ${opts.ticket}`);
+      console.error('Expected format: PROJECT-NUMBER (e.g., ENG-123, ID-9520)');
+      process.exit(1);
+    }
+
     await runPipeline({
       ticketId: opts.ticket,
       workingDir: opts.workingDir,
@@ -46,6 +54,12 @@ program
   .requiredOption('--ticket <id>', 'Ticket ID')
   .requiredOption('--working-dir <path>', 'Project working directory')
   .action((opts) => {
+    // Validate ticket ID
+    if (!validateTicketId(opts.ticket)) {
+      console.error(`Invalid ticket ID format: ${opts.ticket}`);
+      process.exit(1);
+    }
+
     const state = loadRunState(opts.workingDir, opts.ticket);
     if (!state) {
       console.log(`No run found for ticket ${opts.ticket} in ${opts.workingDir}`);
@@ -86,6 +100,12 @@ program
   .option('--ticket-title <title>', 'Ticket title/summary')
   .option('--ticket-body <body>', 'Ticket description/body')
   .action(async (opts) => {
+    // Validate ticket ID
+    if (!validateTicketId(opts.ticket)) {
+      console.error(`Invalid ticket ID format: ${opts.ticket}`);
+      process.exit(1);
+    }
+
     const state = loadRunState(opts.workingDir, opts.ticket);
     if (!state) {
       console.log(`No run found for ticket ${opts.ticket}`);
@@ -128,6 +148,12 @@ program
     const config = loadConfig(opts.config);
     if (!config.jira) {
       console.error('Jira is not configured in sdlc.config.json');
+      process.exit(1);
+    }
+
+    // Validate parent ticket ID if provided
+    if (opts.parent && !validateTicketId(opts.parent)) {
+      console.error(`Invalid parent ticket ID format: ${opts.parent}`);
       process.exit(1);
     }
 
@@ -196,6 +222,31 @@ program
       ticketTitle: summary.trim(),
       ticketBody: description || undefined,
     });
+  });
+
+program
+  .command('reset-layer')
+  .description('Reset a layer back to pending so it can be re-run')
+  .requiredOption('--ticket <id>', 'Ticket ID')
+  .requiredOption('--working-dir <path>', 'Project working directory')
+  .requiredOption('--layer <layer>', 'Layer to reset', validateLayer)
+  .action((opts) => {
+    if (!validateTicketId(opts.ticket)) {
+      console.error(`Invalid ticket ID format: ${opts.ticket}`);
+      process.exit(1);
+    }
+
+    const state = loadRunState(opts.workingDir, opts.ticket);
+    if (!state) {
+      console.error(`No run found for ticket ${opts.ticket} in ${opts.workingDir}`);
+      process.exit(1);
+    }
+
+    const layer = opts.layer as LayerName;
+    const prev = state.layers[layer].status;
+    resetLayer(state, layer);
+    console.log(`\n  Reset ${layer}: ${prev} → pending`);
+    console.log(`\n  Run 'sdlc resume --ticket ${opts.ticket} --working-dir ${opts.workingDir}' to continue from this layer.\n`);
   });
 
 program
